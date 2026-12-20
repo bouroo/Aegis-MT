@@ -87,6 +87,8 @@ pub struct Orchestrator {
     state: Mutex<OrchestratorState>,
     risk: Mutex<RiskConfig>,
     min_confidence: Mutex<f64>,
+    /// Last quote seen per symbol, shared so late bridge signals can be priced.
+    latest_ticks: Mutex<HashMap<String, Tick>>,
 }
 
 impl Orchestrator {
@@ -104,6 +106,7 @@ impl Orchestrator {
             }),
             min_confidence: Mutex::new(risk.min_confidence),
             risk: Mutex::new(risk),
+            latest_ticks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -162,6 +165,16 @@ impl Orchestrator {
         let mut out: Vec<Position> = state.positions.values().cloned().collect();
         out.sort_by(|a, b| a.symbol.cmp(&b.symbol));
         out
+    }
+
+    /// Last quote seen for a symbol, if any.
+    #[must_use]
+    pub fn latest_tick(&self, symbol: &str) -> Option<Tick> {
+        self.latest_ticks
+            .lock()
+            .expect("latest tick lock poisoned")
+            .get(symbol)
+            .cloned()
     }
 
     /// Whether the pipeline is paused.
@@ -232,7 +245,30 @@ impl Orchestrator {
             table: "ticks".into(),
             json: tick_json(tick).to_string(),
         });
+        self.latest_ticks
+            .lock()
+            .expect("latest tick lock poisoned")
+            .insert(tick.symbol.clone(), tick.clone());
 
+        self.dispatch_signals(tick, signals, trace_id).await
+    }
+
+    /// Gates signals against the latest quote without recording a new tick.
+    ///
+    /// Used by the M2 bridge, whose signals arrive between ticks: the tick was
+    /// already recorded when the bridge sent it, so only the signal side of
+    /// the pipeline runs.
+    pub async fn process_signals(&self, tick: &Tick, signals: Vec<Signal>) -> Vec<Signal> {
+        let trace_id = TraceId::new();
+        self.dispatch_signals(tick, signals, trace_id).await
+    }
+
+    async fn dispatch_signals(
+        &self,
+        tick: &Tick,
+        signals: Vec<Signal>,
+        trace_id: TraceId,
+    ) -> Vec<Signal> {
         let accepted = self.arbitrate(&signals, trace_id, tick.ts);
         let mut dispatched = Vec::new();
 

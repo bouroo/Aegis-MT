@@ -145,6 +145,49 @@ impl Default for AuditConfig {
     }
 }
 
+/// MT5 bridge listener configuration.
+///
+/// The two 32-byte HMAC keys come from the environment
+/// (`AEGIS_BRIDGE_SESSION_KEY`, `AEGIS_BRIDGE_FRAME_KEY`), never from TOML.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BridgeConfig {
+    /// Whether the bridge listener starts with the daemon.
+    pub enabled: bool,
+    /// Address the authenticated bridge listener binds to.
+    pub bind: String,
+}
+
+impl Default for BridgeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: "127.0.0.1:8090".to_string(),
+        }
+    }
+}
+
+impl BridgeConfig {
+    /// Reads the bridge keys from the environment.
+    ///
+    /// # Errors
+    /// Returns an error when either key is missing or is not 64 hex chars.
+    pub fn keys(&self) -> Result<mt5_gateway::bridge::BridgeKeys, ConfigError> {
+        let session = std::env::var("AEGIS_BRIDGE_SESSION_KEY").map_err(|_| {
+            ConfigError::Invalid("AEGIS_BRIDGE_SESSION_KEY must be set to run the bridge".into())
+        })?;
+        let frame = std::env::var("AEGIS_BRIDGE_FRAME_KEY").map_err(|_| {
+            ConfigError::Invalid("AEGIS_BRIDGE_FRAME_KEY must be set to run the bridge".into())
+        })?;
+        let session_key = mt5_gateway::parse_key(session.trim()).map_err(|e| {
+            ConfigError::Invalid(format!("AEGIS_BRIDGE_SESSION_KEY is invalid: {e}"))
+        })?;
+        let frame_key = mt5_gateway::parse_key(frame.trim())
+            .map_err(|e| ConfigError::Invalid(format!("AEGIS_BRIDGE_FRAME_KEY is invalid: {e}")))?;
+        Ok(mt5_gateway::bridge::BridgeKeys::new(session_key, frame_key))
+    }
+}
+
 /// The daemon's full configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AegisConfig {
@@ -161,6 +204,8 @@ pub struct AegisConfig {
     pub audit: AuditConfig,
     #[serde(default)]
     pub risk: RiskConfig,
+    #[serde(default)]
+    pub bridge: BridgeConfig,
     /// How long an arming stays valid, in milliseconds.
     #[serde(default = "default_arm_ttl_ms")]
     pub arm_ttl_ms: i64,
@@ -179,6 +224,7 @@ impl Default for AegisConfig {
             backend: BackendConfig::default(),
             audit: AuditConfig::default(),
             risk: RiskConfig::default(),
+            bridge: BridgeConfig::default(),
             arm_ttl_ms: default_arm_ttl_ms(),
         }
     }
@@ -284,6 +330,19 @@ impl AegisConfig {
                         )));
                     }
                 },
+                "bridge" => match field {
+                    "enabled" => {
+                        self.bridge.enabled = value.parse().map_err(|_| {
+                            ConfigError::Invalid(format!("bridge.enabled must be a bool in {key}"))
+                        })?;
+                    }
+                    "bind" => self.bridge.bind = value,
+                    other => {
+                        return Err(ConfigError::Invalid(format!(
+                            "unknown bridge option {other:?} in {key}"
+                        )));
+                    }
+                },
                 "risk" => {
                     let parsed: f64 = value.parse().map_err(|_| {
                         ConfigError::Invalid(format!("risk.{field} must be a number in {key}"))
@@ -345,6 +404,12 @@ impl AegisConfig {
         }
         if self.arm_ttl_ms <= 0 {
             return Err(ConfigError::Invalid("arm_ttl_ms must be positive".into()));
+        }
+        if self.bridge.enabled && self.bridge.bind.parse::<std::net::SocketAddr>().is_err() {
+            return Err(ConfigError::Invalid(format!(
+                "bridge.bind {:?} is not a socket address",
+                self.bridge.bind
+            )));
         }
         Ok(())
     }
@@ -422,6 +487,21 @@ max_order_lots = 2.5
     fn missing_file_yields_defaults() {
         let config = AegisConfig::load("/nonexistent/aegis.toml").unwrap();
         assert_eq!(config.mode, Mode::DryRun);
+    }
+
+    #[test]
+    fn bridge_defaults_to_disabled() {
+        let config = AegisConfig::default();
+        assert!(!config.bridge.enabled);
+        assert_eq!(config.bridge.bind, "127.0.0.1:8090");
+    }
+
+    #[test]
+    fn rejects_a_malformed_bridge_bind_when_enabled() {
+        let mut config = AegisConfig::default();
+        config.bridge.enabled = true;
+        config.bridge.bind = "not-an-address".into();
+        assert!(matches!(config.validate(), Err(ConfigError::Invalid(_))));
     }
 
     #[test]
