@@ -1,0 +1,179 @@
+syntax = "proto3";
+
+package aegis.v1;
+
+// Control plane for the Aegis-MT daemon.
+//
+// Every command in this service is mirrored one-for-one by the REST adapter
+// and the WebSocket adapter, so the three transports are behaviourally
+// interchangeable.
+
+service Control {
+  rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
+  rpc Pause(PauseRequest) returns (PauseResponse);
+  rpc Resume(ResumeRequest) returns (ResumeResponse);
+  rpc FlattenAll(FlattenAllRequest) returns (FlattenAllResponse);
+  rpc GetConfig(GetConfigRequest) returns (GetConfigResponse);
+  rpc PatchRiskConfig(PatchRiskConfigRequest) returns (PatchRiskConfigResponse);
+  rpc RunBacktest(RunBacktestRequest) returns (RunBacktestResponse);
+  rpc ValidateStrategy(ValidateStrategyRequest) returns (ValidateStrategyResponse);
+  rpc ArmLive(ArmLiveRequest) returns (ArmLiveResponse);
+  rpc DisarmLive(DisarmLiveRequest) returns (DisarmLiveResponse);
+  rpc GetAudit(GetAuditRequest) returns (GetAuditResponse);
+  rpc StreamEvents(StreamEventsRequest) returns (stream PipelineEvent);
+  rpc StreamLogs(StreamLogsRequest) returns (stream LogRecord);
+}
+
+// Trading mode of the daemon.
+enum Mode {
+  MODE_UNSPECIFIED = 0;
+  MODE_DRY_RUN = 1;
+  MODE_REPLAY = 2;
+  MODE_LIVE = 3;
+}
+
+// Arm state of the live-trading gate.
+enum ArmState {
+  ARM_STATE_UNSPECIFIED = 0;
+  ARM_STATE_DISARMED = 1;
+  ARM_STATE_ARMED = 2;
+}
+
+// One position.
+message Position {
+  string symbol = 1;
+  string side = 2;
+  double volume = 3;
+  double avg_price = 4;
+  optional double sl = 5;
+  optional double tp = 6;
+}
+
+// One open position set.
+message GetStatusRequest {}
+
+message GetStatusResponse {
+  Mode mode = 1;
+  ArmState arm_state = 2;
+  bool paused = 3;
+  bool locked = 4;
+  double equity = 5;
+  int64 tick_count = 6;
+  int64 signal_count = 7;
+  int64 order_count = 8;
+  int64 fill_count = 9;
+  int64 veto_count = 10;
+  string backend = 11;
+  repeated string loaded_eas = 12;
+  repeated Position positions = 13;
+  int64 uptime_ms = 14;
+  string version = 15;
+}
+
+message PauseRequest {}
+
+message PauseResponse {
+  bool paused = 1;
+  string detail = 2;
+}
+
+message ResumeRequest {}
+
+message ResumeResponse {
+  bool paused = 1;
+  bool locked = 2;
+  string detail = 3;
+}
+
+message FlattenAllRequest {}
+
+message FlattenAllResponse {
+  int32 closed = 1;
+  string detail = 2;
+}
+
+message GetConfigRequest {}
+
+message GetConfigResponse {
+  string config_json = 1;
+}
+
+message PatchRiskConfigRequest {
+  string risk_config_json = 1;
+}
+
+message PatchRiskConfigResponse {
+  string risk_config_json = 1;
+  string detail = 2;
+}
+
+message RunBacktestRequest {
+  string strategy_path = 1;
+  string tick_source = 2;
+  int64 seed = 3;
+}
+
+message RunBacktestResponse {
+  int64 signals = 1;
+  int64 orders = 2;
+  int64 fills = 3;
+  int64 vetoes = 4;
+  string detail = 5;
+}
+
+message ValidateStrategyRequest {
+  string strategy_path = 1;
+}
+
+message ValidateStrategyResponse {
+  bool valid = 1;
+  repeated string errors = 2;
+  repeated string subscriptions = 3;
+}
+
+message ArmLiveRequest {
+  string confirm_token = 1;
+}
+
+message ArmLiveResponse {
+  ArmState arm_state = 1;
+  int64 ttl_ms = 2;
+  string detail = 3;
+}
+
+message DisarmLiveRequest {}
+
+message DisarmLiveResponse {
+  ArmState arm_state = 1;
+  string detail = 2;
+}
+
+message GetAuditRequest {
+  string table = 1;
+  int64 limit = 2;
+  string trace_id = 3;
+}
+
+message GetAuditResponse {
+  repeated string rows_json = 1;
+}
+
+message StreamEventsRequest {}
+
+message PipelineEvent {
+  string stage = 1;
+  string trace_id = 2;
+  int64 ts = 3;
+  string payload_json = 4;
+}
+
+message StreamLogsRequest {
+  string level = 1;
+}
+
+message LogRecord {
+  string level = 1;
+  string target = 2;
+  string message = 3;
+  int64 ts = 4;
+}

@@ -1,0 +1,175 @@
+//! The daemon: wires the pieces together and drives the pipeline.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use control_api::model::{LogLine, StreamEvent};
+use domain::Tick;
+use js_ea_runtime::host::HostEvent;
+use js_ea_runtime::loader::ScriptLoader;
+use js_ea_runtime::runtime::RuntimeLimits;
+use mt5_gateway::backend::Backend;
+use tokio::sync::broadcast;
+
+use crate::arm::ArmStateMachine;
+use crate::audit::AuditStore;
+use crate::config::AegisConfig;
+use crate::control::DaemonControlService;
+use crate::orchestrator::Orchestrator;
+
+/// The running daemon.
+pub struct Daemon {
+    pub config: AegisConfig,
+    pub orchestrator: Arc<Orchestrator>,
+    pub audit: Arc<AuditStore>,
+    pub arm: Arc<ArmStateMachine>,
+    pub control: Arc<DaemonControlService>,
+    pub loader: Arc<ScriptLoader>,
+    pub backend: Arc<dyn Backend>,
+    events: broadcast::Sender<StreamEvent>,
+}
+
+impl Daemon {
+    /// Builds a daemon from a configuration.
+    ///
+    /// # Errors
+    /// Returns an error when the audit store or the strategy cannot be opened.
+    pub fn new(config: AegisConfig) -> anyhow::Result<Self> {
+        let audit = AuditStore::open(Path::new(&config.audit.path))
+            .map_err(|e| anyhow::anyhow!("cannot open the audit store: {e}"))?;
+
+        let replay_ticks = if config.mode == crate::config::Mode::Replay {
+            audit
+                .read_ticks(None)
+                .map_err(|e| anyhow::anyhow!("cannot read recorded ticks: {e}"))?
+        } else {
+            Vec::new()
+        };
+
+        let backend = crate::backend_factory::build_backend(
+            config.mode,
+            config.backend.seed,
+            replay_ticks,
+            Box::new(mt5_gateway::clock::SystemClock),
+        );
+
+        let orchestrator = Arc::new(Orchestrator::new(
+            Arc::clone(&backend),
+            Arc::clone(&audit),
+            config.risk_limits(),
+        ));
+
+        let arm = Arc::new(ArmStateMachine::new(
+            config.mode,
+            std::time::Duration::from_millis(config.arm_ttl_ms.unsigned_abs()),
+        ));
+
+        let (events, _) = broadcast::channel(1024);
+        let loader = Arc::new(ScriptLoader::new(RuntimeLimits::default()));
+
+        let control = DaemonControlService::new(
+            Arc::clone(&orchestrator),
+            Arc::clone(&audit),
+            Arc::clone(&arm),
+            Arc::clone(&loader),
+            crate::config::arm_confirm_token(),
+        );
+
+        Ok(Self {
+            config,
+            orchestrator,
+            audit,
+            arm,
+            control,
+            loader,
+            backend,
+            events,
+        })
+    }
+
+    /// Loads the configured strategy into the runtime.
+    ///
+    /// # Errors
+    /// Returns an error when the strategy file cannot be loaded.
+    pub fn load_strategy(&self) -> anyhow::Result<()> {
+        let path = Path::new(&self.config.strategy.path);
+        let name = path.file_stem().map_or_else(
+            || "strategy".to_string(),
+            |s| s.to_string_lossy().to_string(),
+        );
+        self.loader
+            .load(&name, path)
+            .map_err(|e| anyhow::anyhow!("cannot load strategy {}: {e}", path.display()))?;
+        Ok(())
+    }
+
+    /// Runs one tick through every loaded EA and the rest of the pipeline.
+    ///
+    /// Returns the signals the EAs produced.
+    pub async fn process_tick(&self, tick: &Tick) -> Vec<domain::Signal> {
+        let mut signals = Vec::new();
+        for name in self.loader.names() {
+            let Some(runtime) = self.loader.get(&name) else {
+                continue;
+            };
+            let events = match runtime.call_on_tick(tick) {
+                Ok(events) => events,
+                Err(e) => {
+                    tracing::warn!(ea = %name, error = %e, "EA call failed");
+                    continue;
+                }
+            };
+            for event in events {
+                match event {
+                    HostEvent::Signal(signal) => signals.push(signal),
+                    HostEvent::Log { level, message } => {
+                        let line = LogLine {
+                            level: level.as_str().to_string(),
+                            target: name.clone(),
+                            message,
+                            ts: tick.ts,
+                        };
+                        self.control.publish_log(line);
+                    }
+                    HostEvent::Subscribed { .. } => {}
+                }
+            }
+        }
+
+        let dispatched = self.orchestrator.process_tick(tick, signals).await;
+        let trace_id = domain::TraceId::new().to_string();
+        let payload = serde_json::json!({
+            "symbol": tick.symbol,
+            "dispatched": dispatched.len(),
+        });
+        let _ = self.events.send(StreamEvent {
+            stage: "tick".to_string(),
+            trace_id,
+            ts: tick.ts,
+            payload_json: payload.to_string(),
+        });
+        dispatched
+    }
+
+    /// Drains the backend's tick stream, driving the pipeline.
+    ///
+    /// Returns the number of ticks processed.
+    pub async fn run_replay(&self, max_ticks: Option<u64>) -> u64 {
+        let mut processed = 0_u64;
+        while let Ok(Some(tick)) = self.backend.next_tick().await {
+            self.process_tick(&tick).await;
+            processed += 1;
+            if let Some(max) = max_ticks {
+                if processed >= max {
+                    break;
+                }
+            }
+        }
+        processed
+    }
+
+    /// Publishes a log line to API subscribers.
+    pub fn publish_log(&self, line: LogLine) {
+        self.control.publish_log(line);
+    }
+}

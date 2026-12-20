@@ -1,0 +1,433 @@
+//! Configuration loading.
+//!
+//! `aegis.toml` holds non-secret settings; secrets (API token, HMAC keys) come
+//! from the environment only, with the `AEGIS__section__key` override form
+//! applied to every field.
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Failure while loading configuration.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("cannot read {path}: {source}")]
+    Io {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cannot parse TOML: {0}")]
+    Parse(#[from] toml::de::Error),
+    #[error("invalid configuration: {0}")]
+    Invalid(String),
+}
+
+/// The trading mode the daemon runs in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    DryRun,
+    Replay,
+    Live,
+}
+
+impl Mode {
+    /// Stable lowercase name.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DryRun => "dry_run",
+            Self::Replay => "replay",
+            Self::Live => "live",
+        }
+    }
+}
+
+/// Server configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerConfig {
+    /// Address the HTTP/WebSocket API binds to.
+    pub bind: String,
+    /// Address the gRPC API binds to.
+    pub grpc_bind: String,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            bind: "127.0.0.1:8080".to_string(),
+            grpc_bind: "127.0.0.1:8081".to_string(),
+        }
+    }
+}
+
+/// Risk limits, mirroring `risk-engine`'s configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RiskConfig {
+    pub min_confidence: f64,
+    pub max_order_lots: f64,
+    pub max_symbol_lots: f64,
+    pub max_total_lots: f64,
+    pub max_drawdown_pct: f64,
+    pub max_daily_loss: f64,
+    pub max_orders_per_window: u32,
+}
+
+impl Default for RiskConfig {
+    fn default() -> Self {
+        Self {
+            min_confidence: 0.5,
+            max_order_lots: 1.0,
+            max_symbol_lots: 5.0,
+            max_total_lots: 10.0,
+            max_drawdown_pct: 0.2,
+            max_daily_loss: 5_000.0,
+            max_orders_per_window: 20,
+        }
+    }
+}
+
+/// Strategy configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StrategyConfig {
+    /// Path to the strategy source file.
+    pub path: String,
+    /// Symbols the strategy subscribes to, if declared in config.
+    #[serde(default)]
+    pub symbols: Vec<String>,
+}
+
+impl Default for StrategyConfig {
+    fn default() -> Self {
+        Self {
+            path: "strategies/samples/ema_cross.ts".to_string(),
+            symbols: Vec::new(),
+        }
+    }
+}
+
+/// Backend configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackendConfig {
+    /// Seed for the deterministic RNG used by the dry-run backend.
+    pub seed: u64,
+    /// SQLite file holding recorded ticks for replay.
+    pub replay_source: String,
+}
+
+impl Default for BackendConfig {
+    fn default() -> Self {
+        Self {
+            seed: 42,
+            replay_source: "data/aegis.db".to_string(),
+        }
+    }
+}
+
+/// Audit store configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuditConfig {
+    /// SQLite database path.
+    pub path: String,
+}
+
+impl Default for AuditConfig {
+    fn default() -> Self {
+        Self {
+            path: "data/aegis.db".to_string(),
+        }
+    }
+}
+
+/// The daemon's full configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AegisConfig {
+    /// Trading mode. M1 always starts in dry-run.
+    #[serde(default)]
+    pub mode: Mode,
+    #[serde(default)]
+    pub server: ServerConfig,
+    #[serde(default)]
+    pub strategy: StrategyConfig,
+    #[serde(default)]
+    pub backend: BackendConfig,
+    #[serde(default)]
+    pub audit: AuditConfig,
+    #[serde(default)]
+    pub risk: RiskConfig,
+    /// How long an arming stays valid, in milliseconds.
+    #[serde(default = "default_arm_ttl_ms")]
+    pub arm_ttl_ms: i64,
+}
+
+fn default_arm_ttl_ms() -> i64 {
+    300_000
+}
+
+impl Default for AegisConfig {
+    fn default() -> Self {
+        Self {
+            mode: Mode::DryRun,
+            server: ServerConfig::default(),
+            strategy: StrategyConfig::default(),
+            backend: BackendConfig::default(),
+            audit: AuditConfig::default(),
+            risk: RiskConfig::default(),
+            arm_ttl_ms: default_arm_ttl_ms(),
+        }
+    }
+}
+
+impl AegisConfig {
+    /// Loads configuration from a TOML file, applying environment overrides.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] when the file cannot be read or parsed, or when
+    /// an override is malformed.
+    pub fn load(path: &str) -> Result<Self, ConfigError> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(source) => {
+                return Err(ConfigError::Io {
+                    path: path.to_string(),
+                    source,
+                });
+            }
+        };
+        let mut config: Self = toml::from_str(&text)?;
+        config.apply_env_overrides()?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Applies `AEGIS__section__key=value` overrides.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] when an override targets an unknown key or has
+    /// an unparsable value.
+    pub fn apply_env_overrides(&mut self) -> Result<(), ConfigError> {
+        for (key, value) in std::env::vars() {
+            let Some(rest) = key.strip_prefix("AEGIS__") else {
+                continue;
+            };
+            let mut parts = rest.split("__");
+            let (Some(section), Some(field)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            if parts.next().is_some() {
+                return Err(ConfigError::Invalid(format!(
+                    "environment override {key} has too many sections"
+                )));
+            }
+            match section {
+                "mode" => {
+                    self.mode = match value.as_str() {
+                        "dry_run" => Mode::DryRun,
+                        "replay" => Mode::Replay,
+                        "live" => Mode::Live,
+                        other => {
+                            return Err(ConfigError::Invalid(format!(
+                                "unknown mode {other:?} in {key}"
+                            )));
+                        }
+                    };
+                }
+                "server" => match field {
+                    "bind" => self.server.bind = value,
+                    "grpc_bind" => self.server.grpc_bind = value,
+                    other => {
+                        return Err(ConfigError::Invalid(format!(
+                            "unknown server option {other:?} in {key}"
+                        )));
+                    }
+                },
+                "strategy" => match field {
+                    "path" => self.strategy.path = value,
+                    "symbols" => {
+                        self.strategy.symbols = value
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                    }
+                    other => {
+                        return Err(ConfigError::Invalid(format!(
+                            "unknown strategy option {other:?} in {key}"
+                        )));
+                    }
+                },
+                "backend" => match field {
+                    "seed" => {
+                        self.backend.seed = value.parse().map_err(|_| {
+                            ConfigError::Invalid(format!("backend.seed must be a number in {key}"))
+                        })?;
+                    }
+                    "replay_source" => self.backend.replay_source = value,
+                    other => {
+                        return Err(ConfigError::Invalid(format!(
+                            "unknown backend option {other:?} in {key}"
+                        )));
+                    }
+                },
+                "audit" => match field {
+                    "path" => self.audit.path = value,
+                    other => {
+                        return Err(ConfigError::Invalid(format!(
+                            "unknown audit option {other:?} in {key}"
+                        )));
+                    }
+                },
+                "risk" => {
+                    let parsed: f64 = value.parse().map_err(|_| {
+                        ConfigError::Invalid(format!("risk.{field} must be a number in {key}"))
+                    })?;
+                    match field {
+                        "min_confidence" => self.risk.min_confidence = parsed,
+                        "max_order_lots" => self.risk.max_order_lots = parsed,
+                        "max_symbol_lots" => self.risk.max_symbol_lots = parsed,
+                        "max_total_lots" => self.risk.max_total_lots = parsed,
+                        "max_drawdown_pct" => self.risk.max_drawdown_pct = parsed,
+                        "max_daily_loss" => self.risk.max_daily_loss = parsed,
+                        other => {
+                            return Err(ConfigError::Invalid(format!(
+                                "unknown risk option {other:?} in {key}"
+                            )));
+                        }
+                    }
+                }
+                "arm_ttl_ms" => {
+                    self.arm_ttl_ms = value.parse().map_err(|_| {
+                        ConfigError::Invalid(format!("arm_ttl_ms must be a number in {key}"))
+                    })?;
+                }
+                other => {
+                    return Err(ConfigError::Invalid(format!(
+                        "unknown configuration section {other:?} in {key}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Rejects configurations that would be unsafe or incoherent.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] when a limit is not positive or the mode is
+    /// unsupported.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.risk.max_order_lots <= 0.0 {
+            return Err(ConfigError::Invalid(
+                "risk.max_order_lots must be positive".into(),
+            ));
+        }
+        if self.risk.max_symbol_lots <= 0.0 {
+            return Err(ConfigError::Invalid(
+                "risk.max_symbol_lots must be positive".into(),
+            ));
+        }
+        if self.risk.max_total_lots <= 0.0 {
+            return Err(ConfigError::Invalid(
+                "risk.max_total_lots must be positive".into(),
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.risk.min_confidence) {
+            return Err(ConfigError::Invalid(
+                "risk.min_confidence must be between 0 and 1".into(),
+            ));
+        }
+        if self.arm_ttl_ms <= 0 {
+            return Err(ConfigError::Invalid("arm_ttl_ms must be positive".into()));
+        }
+        Ok(())
+    }
+
+    /// The risk limits in the shape the risk engine expects.
+    #[must_use]
+    pub fn risk_limits(&self) -> risk_engine::RiskConfig {
+        risk_engine::RiskConfig {
+            min_confidence: self.risk.min_confidence,
+            max_order_lots: self.risk.max_order_lots,
+            max_symbol_lots: self.risk.max_symbol_lots,
+            max_total_lots: self.risk.max_total_lots,
+            max_drawdown_pct: self.risk.max_drawdown_pct,
+            max_daily_loss: self.risk.max_daily_loss,
+            max_spread: Vec::new(),
+            max_orders_per_window: self.risk.max_orders_per_window,
+        }
+    }
+}
+
+/// The API bearer token, read from the environment.
+///
+/// Secrets never live in `aegis.toml`.
+#[must_use]
+pub fn api_token() -> Option<String> {
+    std::env::var("AEGIS_API_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty())
+}
+
+/// The token used to confirm live arming.
+#[must_use]
+pub fn arm_confirm_token() -> Option<String> {
+    std::env::var("AEGIS_ARM_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AegisConfig, ConfigError, Mode};
+
+    #[test]
+    fn defaults_are_dry_run() {
+        let config = AegisConfig::default();
+        assert_eq!(config.mode, Mode::DryRun);
+    }
+
+    #[test]
+    fn parses_a_toml_file() {
+        let dir = std::env::temp_dir().join("aegis-config-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("aegis.toml");
+        std::fs::write(
+            &path,
+            r#"
+mode = "replay"
+
+[server]
+bind = "0.0.0.0:9000"
+
+[risk]
+max_order_lots = 2.5
+"#,
+        )
+        .unwrap();
+        let config = AegisConfig::load(path.to_str().unwrap()).unwrap();
+        assert_eq!(config.mode, Mode::Replay);
+        assert_eq!(config.server.bind, "0.0.0.0:9000");
+        assert!((config.risk.max_order_lots - 2.5).abs() < f64::EPSILON);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn missing_file_yields_defaults() {
+        let config = AegisConfig::load("/nonexistent/aegis.toml").unwrap();
+        assert_eq!(config.mode, Mode::DryRun);
+    }
+
+    #[test]
+    fn rejects_negative_limits() {
+        let mut config = AegisConfig::default();
+        config.risk.max_order_lots = 0.0;
+        assert!(matches!(config.validate(), Err(ConfigError::Invalid(_))));
+    }
+}

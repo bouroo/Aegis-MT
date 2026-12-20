@@ -1,0 +1,314 @@
+//! End-to-end replay test.
+//!
+//! The sample EA runs the full pipeline over a recorded tick series: EA →
+//! signal → arbiter → order request → risk → dispatch → fill → audit. The test
+//! asserts that every stage left an audit row, and that two runs produce
+//! identical audit output.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use botd::audit::AuditStore;
+use botd::config::AegisConfig;
+use botd::orchestrator::Orchestrator;
+use botd::service::Daemon;
+use domain::Tick;
+
+/// A deterministic price series with a rising and a falling leg, so the EMA
+/// crossover actually fires.
+fn recorded_ticks() -> Vec<Tick> {
+    let mut ticks = Vec::new();
+    let mut ts = 1_700_000_000_000_i64;
+    let mut price = 1.1000_f64;
+
+    // Falling leg: 30 ticks.
+    for _ in 0..30 {
+        price -= 0.0002;
+        ticks.push(tick(ts, price));
+        ts += 1_000;
+    }
+    // Rising leg: 40 ticks.
+    for _ in 0..40 {
+        price += 0.0004;
+        ticks.push(tick(ts, price));
+        ts += 1_000;
+    }
+    // Falling leg again: 30 ticks.
+    for _ in 0..30 {
+        price -= 0.0003;
+        ticks.push(tick(ts, price));
+        ts += 1_000;
+    }
+    ticks
+}
+
+fn tick(ts: i64, mid: f64) -> Tick {
+    Tick {
+        ts,
+        symbol: "EURUSD".into(),
+        bid: mid - 0.0001,
+        ask: mid + 0.0001,
+        volume: 1.0,
+    }
+}
+
+fn strategy_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .join("strategies/samples/ema_cross.ts")
+}
+
+/// Runs the replay and returns the audit rows, keyed by table.
+///
+/// The replay follows the real path: ticks are recorded into the audit store,
+/// the daemon reads them back through the `ReplayBackend`, and the pipeline
+/// consumes them.
+async fn run_replay(db: &str) -> Vec<(String, String)> {
+    seed_ticks(db);
+
+    let config = AegisConfig {
+        mode: botd::config::Mode::Replay,
+        audit: botd::config::AuditConfig {
+            path: db.to_string(),
+        },
+        strategy: botd::config::StrategyConfig {
+            path: strategy_path().to_string_lossy().to_string(),
+            symbols: Vec::new(),
+        },
+        ..AegisConfig::default()
+    };
+
+    let daemon = Daemon::new(config).expect("daemon");
+    daemon.load_strategy().expect("strategy");
+
+    let processed = daemon.run_replay(None).await;
+    assert!(processed > 0, "the pipeline must have processed ticks");
+    assert_eq!(
+        processed as usize,
+        recorded_ticks().len(),
+        "the replay backend must supply every recorded tick"
+    );
+
+    let counters = daemon.orchestrator.counters().snapshot();
+    assert!(counters.ticks > 0, "the pipeline must have counted ticks");
+
+    // Let the audit writer drain.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let store = AuditStore::open(std::path::Path::new(db)).expect("audit store");
+    let rows = store.query(None, Some(10_000), None).expect("query");
+    rows.into_iter().map(|r| (r.table, r.json)).collect()
+}
+
+/// Records the tick series into the audit store so it can be replayed.
+fn seed_ticks(db: &str) {
+    let store = AuditStore::open(std::path::Path::new(db)).expect("audit store");
+    for tick in recorded_ticks() {
+        let json = serde_json::json!({
+            "ts": tick.ts,
+            "symbol": tick.symbol,
+            "bid": tick.bid,
+            "ask": tick.ask,
+            "volume": tick.volume,
+        });
+        store
+            .record_sync(botd::audit::AuditRow {
+                table: "ticks".into(),
+                json: json.to_string(),
+            })
+            .expect("seed tick");
+    }
+}
+
+/// Counts the rows in each table.
+fn table_counts(rows: &[(String, String)]) -> std::collections::BTreeMap<String, usize> {
+    let mut counts = std::collections::BTreeMap::new();
+    for (table, _) in rows {
+        *counts.entry(table.clone()).or_insert(0) += 1;
+    }
+    counts
+}
+
+#[tokio::test]
+async fn replay_drives_the_full_pipeline_and_audits_every_stage() {
+    let db = temp_db("e2e_replay");
+    let rows = run_replay(&db).await;
+
+    let counts = table_counts(&rows);
+
+    assert!(
+        counts.get("events").copied().unwrap_or(0) > 0,
+        "no event rows"
+    );
+    assert!(
+        counts.get("ticks").copied().unwrap_or(0) > 0,
+        "no tick rows"
+    );
+    assert!(
+        counts.get("signals").copied().unwrap_or(0) > 0,
+        "the sample EA emitted no signals"
+    );
+    assert!(
+        counts.get("risk_decisions").copied().unwrap_or(0) > 0,
+        "the risk engine recorded no decisions"
+    );
+    assert!(
+        counts.get("orders").copied().unwrap_or(0) > 0,
+        "no orders were dispatched"
+    );
+    assert!(
+        counts.get("fills").copied().unwrap_or(0) > 0,
+        "no fills were recorded"
+    );
+
+    // The audit trail must carry a trace id on every row that has one.
+    for (table, json) in &rows {
+        if table == "arm_events" || table == "ticks" {
+            continue;
+        }
+        let value: serde_json::Value = serde_json::from_str(json).expect("audit row is JSON");
+        assert!(
+            value
+                .get("trace_id")
+                .and_then(serde_json::Value::as_str)
+                .is_some(),
+            "{table} row has no trace id: {json}"
+        );
+    }
+
+    let _ = std::fs::remove_file(&db);
+}
+
+#[tokio::test]
+async fn replay_is_deterministic_across_runs() {
+    let db_a = temp_db("e2e_det_a");
+    let db_b = temp_db("e2e_det_b");
+
+    let first = normalise(&run_replay(&db_a).await);
+    let second = normalise(&run_replay(&db_b).await);
+
+    assert_eq!(
+        first.len(),
+        second.len(),
+        "the two runs produced a different number of audit rows"
+    );
+    for (a, b) in first.iter().zip(second.iter()) {
+        assert_eq!(a.0, b.0, "table order differs between runs");
+        assert_eq!(a.1, b.1, "audit content differs between runs");
+    }
+
+    let _ = std::fs::remove_file(&db_a);
+    let _ = std::fs::remove_file(&db_b);
+}
+
+/// Removes fields that legitimately differ between runs (ids, wall-clock).
+fn normalise(rows: &[(String, String)]) -> Vec<(String, String)> {
+    rows.iter()
+        .map(|(table, json)| {
+            let mut value: serde_json::Value =
+                serde_json::from_str(json).unwrap_or(serde_json::Value::Null);
+            if let Some(obj) = value.as_object_mut() {
+                obj.remove("id");
+                obj.remove("trace_id");
+            }
+            (table.clone(), value.to_string())
+        })
+        .collect()
+}
+
+fn temp_db(name: &str) -> String {
+    let path = std::env::temp_dir().join(format!("aegis-{name}.db"));
+    let _ = std::fs::remove_file(&path);
+    path.to_string_lossy().to_string()
+}
+
+#[tokio::test]
+async fn the_orchestrator_vetoes_when_paused() {
+    let db = temp_db("e2e_paused");
+    let audit = AuditStore::open(std::path::Path::new(&db)).unwrap();
+    let backend = Arc::new(mt5_gateway::DryRunBackend::with_seed(1));
+    let orchestrator = Orchestrator::new(backend, audit, risk_engine::RiskConfig::default());
+    orchestrator.pause();
+
+    let signal = domain::Signal {
+        ea: "test".into(),
+        symbol: "EURUSD".into(),
+        kind: domain::SignalKind::EnterLong,
+        confidence: 0.9,
+        sl: None,
+        tp: None,
+        rationale: None,
+    };
+    let tick = tick(1_000, 1.1000);
+    let dispatched = orchestrator.process_tick(&tick, vec![signal]).await;
+    assert!(dispatched.is_empty(), "a paused pipeline must not dispatch");
+    assert_eq!(orchestrator.counters().snapshot().vetoes, 1);
+
+    let _ = std::fs::remove_file(&db);
+}
+
+#[tokio::test]
+async fn the_orchestrator_dispatches_when_healthy() {
+    let db = temp_db("e2e_dispatch");
+    let audit = AuditStore::open(std::path::Path::new(&db)).unwrap();
+    let backend = Arc::new(mt5_gateway::DryRunBackend::with_seed(1));
+    backend.set_tick(tick(1_000, 1.1000));
+    let orchestrator = Orchestrator::new(backend, audit, risk_engine::RiskConfig::default());
+
+    let signal = domain::Signal {
+        ea: "test".into(),
+        symbol: "EURUSD".into(),
+        kind: domain::SignalKind::EnterLong,
+        confidence: 0.9,
+        sl: None,
+        tp: None,
+        rationale: None,
+    };
+    let dispatched = orchestrator
+        .process_tick(&tick(1_000, 1.1000), vec![signal])
+        .await;
+    assert_eq!(dispatched.len(), 1, "a healthy pipeline must dispatch");
+    assert_eq!(orchestrator.counters().snapshot().orders, 1);
+    assert_eq!(orchestrator.counters().snapshot().fills, 1);
+    assert_eq!(orchestrator.positions().len(), 1);
+
+    let _ = std::fs::remove_file(&db);
+}
+
+#[tokio::test]
+async fn low_confidence_signals_never_reach_the_risk_engine() {
+    let db = temp_db("e2e_confidence");
+    let audit = AuditStore::open(std::path::Path::new(&db)).unwrap();
+    let backend = Arc::new(mt5_gateway::DryRunBackend::with_seed(1));
+    backend.set_tick(tick(1_000, 1.1000));
+    let orchestrator = Orchestrator::new(backend, audit, risk_engine::RiskConfig::default());
+
+    let signal = domain::Signal {
+        ea: "test".into(),
+        symbol: "EURUSD".into(),
+        kind: domain::SignalKind::EnterLong,
+        confidence: 0.1,
+        sl: None,
+        tp: None,
+        rationale: None,
+    };
+    let dispatched = orchestrator
+        .process_tick(&tick(1_000, 1.1000), vec![signal])
+        .await;
+    assert_eq!(dispatched.len(), 0);
+    assert_eq!(orchestrator.counters().snapshot().rejected_signals, 1);
+    assert_eq!(orchestrator.counters().snapshot().orders, 0);
+
+    let _ = std::fs::remove_file(&db);
+}
+
+#[test]
+fn the_sample_strategy_file_exists() {
+    assert!(
+        strategy_path().exists(),
+        "the sample strategy must exist at {}",
+        strategy_path().display()
+    );
+}
