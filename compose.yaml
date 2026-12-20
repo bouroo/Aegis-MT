@@ -1,0 +1,61 @@
+# Self-hosted Aegis-MT stack.
+#
+#   cp .env.example .env   # fill in AEGIS_API_TOKEN and keys
+#   docker compose up --build -d
+#
+# The daemon is exposed on localhost only by default. Set AEGIS_BIND_ADDR=0.0.0.0
+# (and AEGIS_GRPC_BIND_ADDR as needed), with a TLS reverse proxy or WireGuard
+# in front, if remote access is required. All secrets are env-only, never
+# baked into the image.
+
+services:
+  botd:
+    build:
+      context: .
+      dockerfile: Containerfile
+    image: aegis-mt:local
+    restart: unless-stopped
+    init: true
+    environment:
+      AEGIS_API_TOKEN: ${AEGIS_API_TOKEN:?set AEGIS_API_TOKEN in .env}
+      AEGIS_ARM_TOKEN: ${AEGIS_ARM_TOKEN:-}
+      AEGIS_LLM_API_KEY: ${AEGIS_LLM_API_KEY:-}
+      # Optional bridge keys; required only when AEGIS__bridge__enabled=true.
+      AEGIS_BRIDGE_SESSION_KEY: ${AEGIS_BRIDGE_SESSION_KEY:-}
+      AEGIS_BRIDGE_FRAME_KEY: ${AEGIS_BRIDGE_FRAME_KEY:-}
+      # Bind inside the container; host publishing below controls exposure.
+      AEGIS__server__bind: 0.0.0.0:8080
+      AEGIS__server__grpc_bind: 0.0.0.0:8081
+      AEGIS__audit__path: /data/aegis.db
+      AEGIS__strategy__path: ${AEGIS_STRATEGY_PATH:-/app/strategies/samples/ema_cross.ts}
+      AEGIS__decision__enabled: ${AEGIS_DECISION_MODELS:-false}
+      AEGIS__bridge__enabled: ${AEGIS_BRIDGE_ENABLED:-false}
+      AEGIS__bridge__bind: 0.0.0.0:8090
+    ports:
+      - "${AEGIS_BIND_ADDR:-127.0.0.1}:8080:8080"
+      - "${AEGIS_GRPC_BIND_ADDR:-127.0.0.1}:8081:8081"
+      # The bridge listener is only started when enabled; keep it bound to
+      # localhost unless a tunnel terminates in front of it.
+      - "${AEGIS_BRIDGE_BIND_ADDR:-127.0.0.1}:8090:8090"
+    volumes:
+      - aegis-data:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "curl",
+          "-fsS",
+          "http://127.0.0.1:8080/healthz",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  aegis-data:
