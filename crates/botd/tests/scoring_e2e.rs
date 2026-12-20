@@ -58,9 +58,9 @@ async fn feed_rising(daemon: &Daemon, n: usize) {
     }
 }
 
-async fn rows_after_flush(db: &str) -> Vec<(String, serde_json::Value)> {
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    let store = AuditStore::open(std::path::Path::new(db)).unwrap();
+fn rows_after_flush(daemon: &Daemon) -> Vec<(String, serde_json::Value)> {
+    daemon.audit.flush().unwrap();
+    let store = AuditStore::open(std::path::Path::new(&daemon.config.audit.path)).unwrap();
     store
         .query(None, Some(10_000), None)
         .unwrap()
@@ -101,7 +101,7 @@ async fn decision_models_score_each_signal_and_record_provenance() {
         .await;
     assert_eq!(dispatched.len(), 1, "the weighted signal should dispatch");
 
-    let rows = rows_after_flush(&db).await;
+    let rows = rows_after_flush(&daemon);
     let signal_rows: Vec<&serde_json::Value> = rows
         .iter()
         .filter(|(table, _)| table == "signals")
@@ -175,7 +175,7 @@ async fn model_weight_can_gate_a_low_confidence_ea_signal() {
         .process_tick(&low, vec![signal(0.2)])
         .await;
     assert!(dispatched.is_empty(), "low weighted score must be rejected");
-    let rows = rows_after_flush(&db).await;
+    let rows = rows_after_flush(&daemon);
     let rejected: Vec<&serde_json::Value> = rows
         .iter()
         .filter(|(table, value)| {
@@ -247,7 +247,7 @@ async fn llm_advisory_is_requested_validated_and_audited() {
         .await;
     assert_eq!(dispatched.len(), 1);
 
-    let rows = rows_after_flush(&db).await;
+    let rows = rows_after_flush(&daemon);
     let advisory_rows: Vec<&serde_json::Value> = rows
         .iter()
         .filter(|(table, _)| table == "advisories")
@@ -305,7 +305,7 @@ async fn malformed_llm_output_is_rejected_and_the_eas_confidence_is_used() {
         .process_tick(&final_tick, vec![signal(0.7)])
         .await;
     assert_eq!(dispatched.len(), 1, "model + EA score still dispatches");
-    let rows = rows_after_flush(&db).await;
+    let rows = rows_after_flush(&daemon);
     assert!(
         rows.iter().all(|(table, _)| table != "advisories"),
         "a malformed advisory must not be recorded as an advisory"
@@ -337,7 +337,7 @@ async fn disabled_scoring_keeps_the_existing_ea_only_path() {
         .process_tick(&final_tick, vec![signal(0.8)])
         .await;
     assert_eq!(dispatched.len(), 1);
-    let rows = rows_after_flush(&db).await;
+    let rows = rows_after_flush(&daemon);
     let signal_row = rows
         .iter()
         .find(|(table, value)| table == "signals" && value["accepted"] == true)

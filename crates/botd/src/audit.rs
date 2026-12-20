@@ -44,9 +44,9 @@ pub struct AuditStore {
     events: tokio::sync::broadcast::Sender<crate::control::DaemonEvent>,
 }
 
-/// A row plus an optional completion signal.
+/// A queued audit write, or a flush barrier waiting for all prior writes.
 struct PendingRow {
-    row: AuditRow,
+    row: Option<AuditRow>,
     ack: Option<mpsc::SyncSender<()>>,
 }
 
@@ -83,12 +83,14 @@ impl AuditStore {
                     tracing::error!(error = %e, "audit writer could not configure WAL");
                 }
                 while let Ok(pending) = rx.recv() {
-                    if let Err(e) = write_row(&mut conn, &pending.row) {
-                        tracing::error!(
-                            error = %e,
-                            table = %pending.row.table,
-                            "audit write failed"
-                        );
+                    if let Some(row) = &pending.row {
+                        if let Err(e) = write_row(&mut conn, row) {
+                            tracing::error!(
+                                error = %e,
+                                table = %row.table,
+                                "audit write failed"
+                            );
+                        }
                     }
                     if let Some(ack) = pending.ack {
                         let _ = ack.send(());
@@ -195,9 +197,13 @@ impl AuditStore {
     ///
     /// Returns `false` when the writer thread has stopped.
     pub fn record(&self, row: AuditRow) -> bool {
-        self.writer
-            .as_ref()
-            .is_some_and(|tx| tx.send(PendingRow { row, ack: None }).is_ok())
+        self.writer.as_ref().is_some_and(|tx| {
+            tx.send(PendingRow {
+                row: Some(row),
+                ack: None,
+            })
+            .is_ok()
+        })
     }
 
     /// Queues a row and waits until it is durably written.
@@ -210,7 +216,24 @@ impl AuditStore {
             return Err(AuditError::WriterStopped);
         };
         tx.send(PendingRow {
-            row,
+            row: Some(row),
+            ack: Some(ack_tx),
+        })
+        .map_err(|_| AuditError::WriterStopped)?;
+        ack_rx.recv().map_err(|_| AuditError::WriterStopped)
+    }
+
+    /// Waits until every audit row queued before this call has been written.
+    ///
+    /// # Errors
+    /// Returns [`AuditError`] when the writer thread has stopped.
+    pub fn flush(&self) -> Result<(), AuditError> {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(0);
+        let Some(tx) = self.writer.as_ref() else {
+            return Err(AuditError::WriterStopped);
+        };
+        tx.send(PendingRow {
+            row: None,
             ack: Some(ack_tx),
         })
         .map_err(|_| AuditError::WriterStopped)?;
@@ -565,8 +588,7 @@ mod tests {
             .to_string(),
         };
         store.record_sync(row).unwrap();
-        // The writer thread is async; give it a moment to commit.
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        store.flush().unwrap();
         let rows = store.query(Some("signals"), Some(10), None).unwrap();
         assert_eq!(rows.len(), 1);
         assert!(rows[0].json.contains("EURUSD"));
