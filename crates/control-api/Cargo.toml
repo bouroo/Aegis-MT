@@ -13,6 +13,7 @@ workspace = true
 async-trait = { workspace = true }
 axum = { workspace = true }
 prost = "0.14.6"
+rust-embed = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

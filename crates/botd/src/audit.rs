@@ -165,12 +165,21 @@ impl AuditStore {
                 stage TEXT NOT NULL,
                 json TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS advisories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                trace_id TEXT NOT NULL,
+                ts INTEGER NOT NULL,
+                model TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                json TEXT NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS idx_signals_trace ON signals(trace_id);
             CREATE INDEX IF NOT EXISTS idx_risk_trace ON risk_decisions(trace_id);
             CREATE INDEX IF NOT EXISTS idx_orders_trace ON orders(trace_id);
             CREATE INDEX IF NOT EXISTS idx_fills_trace ON fills(trace_id);
             CREATE INDEX IF NOT EXISTS idx_events_trace ON events(trace_id);
             CREATE INDEX IF NOT EXISTS idx_ticks_symbol_ts ON ticks(symbol, ts);
+            CREATE INDEX IF NOT EXISTS idx_advisories_trace ON advisories(trace_id);
             ",
         )?;
         Ok(())
@@ -230,6 +239,7 @@ impl AuditStore {
                 "fills".into(),
                 "ticks".into(),
                 "events".into(),
+                "advisories".into(),
             ],
         };
         for t in tables {
@@ -244,13 +254,14 @@ impl AuditStore {
                     | "fills"
                     | "ticks"
                     | "events"
+                    | "advisories"
             ) {
                 continue;
             }
             // Only these tables carry a trace id.
             let has_trace = matches!(
                 t.as_str(),
-                "signals" | "risk_decisions" | "orders" | "fills" | "events"
+                "signals" | "risk_decisions" | "orders" | "fills" | "events" | "advisories"
             );
             let sql = match (trace_id, has_trace) {
                 (Some(_), true) => {
@@ -273,6 +284,64 @@ impl AuditStore {
             }
         }
         Ok(rows)
+    }
+
+    /// Reads recent trade memory for a symbol, oldest first.
+    ///
+    /// Pulls the latest signals, risk decisions, orders, and fills from the
+    /// audit trail so an LLM advisory prompt can be grounded in what actually
+    /// happened. Rows are filtered in Rust after a bounded read, so no
+    /// extension queries are required.
+    ///
+    /// # Errors
+    /// Returns [`AuditError`] when the query fails.
+    pub fn recent_trade_memory(
+        &self,
+        symbol: &str,
+        limit: usize,
+    ) -> Result<Vec<(i64, String, String)>, AuditError> {
+        let conn = Connection::open(&self.path)?;
+        let mut entries: Vec<(i64, String, String)> = Vec::new();
+        let sources: [(&str, &str); 4] = [
+            (
+                "signals",
+                "SELECT json FROM signals ORDER BY id DESC LIMIT ?1",
+            ),
+            (
+                "risk_decisions",
+                "SELECT json FROM risk_decisions ORDER BY id DESC LIMIT ?1",
+            ),
+            (
+                "orders",
+                "SELECT json FROM orders ORDER BY id DESC LIMIT ?1",
+            ),
+            ("fills", "SELECT json FROM fills ORDER BY id DESC LIMIT ?1"),
+        ];
+        let window = i64::try_from(limit.saturating_mul(10).max(50)).unwrap_or(i64::MAX);
+        for (table, sql) in sources {
+            let mut stmt = conn.prepare(sql)?;
+            let mut rows = stmt.query([window])?;
+            while let Some(row) = rows.next()? {
+                let json: String = row.get(0)?;
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&json) else {
+                    continue;
+                };
+                if value.get("symbol").and_then(serde_json::Value::as_str) != Some(symbol) {
+                    continue;
+                }
+                let ts = value
+                    .get("ts")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0);
+                entries.push((ts, table_for_memory(table).to_string(), json));
+            }
+        }
+        entries.sort_by_key(|(ts, _, _)| *ts);
+        if entries.len() > limit {
+            let skip = entries.len() - limit;
+            entries.drain(..skip);
+        }
+        Ok(entries)
     }
 
     /// Reads recorded ticks, oldest first.
@@ -438,11 +507,34 @@ fn write_row(conn: &mut Connection, row: &AuditRow) -> Result<(), rusqlite::Erro
                 ],
             )?;
         }
+        "advisories" => {
+            conn.execute(
+                "INSERT INTO advisories (trace_id, ts, model, symbol, json)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    get_str("trace_id"),
+                    get_i64("ts"),
+                    get_str("model"),
+                    get_str("symbol"),
+                    row.json
+                ],
+            )?;
+        }
         other => {
             tracing::warn!(table = other, "audit row targets an unknown table");
         }
     }
     Ok(())
+}
+
+fn table_for_memory(table: &str) -> &'static str {
+    match table {
+        "signals" => "signal",
+        "risk_decisions" => "risk_decision",
+        "orders" => "order",
+        "fills" => "fill",
+        _ => "event",
+    }
 }
 
 #[cfg(test)]

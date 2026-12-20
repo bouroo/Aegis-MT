@@ -22,6 +22,7 @@ use risk_engine::{Quote, RiskConfig, RiskContext};
 use serde::Serialize;
 
 use crate::audit::{AuditRow, AuditStore};
+use crate::scoring::{ScoreContext, ScoringEngine, SignalProvenance};
 
 /// Counters describing pipeline throughput.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -89,7 +90,14 @@ pub struct Orchestrator {
     min_confidence: Mutex<f64>,
     /// Last quote seen per symbol, shared so late bridge signals can be priced.
     latest_ticks: Mutex<HashMap<String, Tick>>,
+    /// Recent tick history per symbol, feeding the decision-model features.
+    tick_history: Mutex<HashMap<String, Vec<Tick>>>,
+    /// Decision-model and LLM scoring, with provenance.
+    scoring: Option<Arc<ScoringEngine>>,
 }
+
+/// How many ticks per symbol the decision-model feature pipeline keeps.
+pub const TICK_HISTORY_LEN: usize = 40;
 
 impl Orchestrator {
     /// Builds an orchestrator.
@@ -107,7 +115,33 @@ impl Orchestrator {
             min_confidence: Mutex::new(risk.min_confidence),
             risk: Mutex::new(risk),
             latest_ticks: Mutex::new(HashMap::new()),
+            tick_history: Mutex::new(HashMap::new()),
+            scoring: None,
         }
+    }
+
+    /// Attaches the decision-model/LLM scoring engine.
+    #[must_use]
+    pub fn with_scoring(mut self, scoring: Arc<ScoringEngine>) -> Self {
+        self.scoring = Some(scoring);
+        self
+    }
+
+    /// The scoring engine, if one is attached.
+    #[must_use]
+    pub fn scoring(&self) -> Option<&Arc<ScoringEngine>> {
+        self.scoring.as_ref()
+    }
+
+    /// Recent tick history for a symbol, oldest first.
+    #[must_use]
+    pub fn tick_history(&self, symbol: &str) -> Vec<Tick> {
+        self.tick_history
+            .lock()
+            .expect("history lock poisoned")
+            .get(symbol)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// The counters.
@@ -249,6 +283,15 @@ impl Orchestrator {
             .lock()
             .expect("latest tick lock poisoned")
             .insert(tick.symbol.clone(), tick.clone());
+        {
+            let mut history = self.tick_history.lock().expect("history lock poisoned");
+            let entries = history.entry(tick.symbol.clone()).or_default();
+            entries.push(tick.clone());
+            if entries.len() > TICK_HISTORY_LEN {
+                let excess = entries.len() - TICK_HISTORY_LEN;
+                entries.drain(..excess);
+            }
+        }
 
         self.dispatch_signals(tick, signals, trace_id).await
     }
@@ -269,10 +312,10 @@ impl Orchestrator {
         signals: Vec<Signal>,
         trace_id: TraceId,
     ) -> Vec<Signal> {
-        let accepted = self.arbitrate(&signals, trace_id, tick.ts);
+        let accepted = self.arbitrate(&signals, trace_id, tick).await;
         let mut dispatched = Vec::new();
 
-        for signal in accepted {
+        for (signal, provenance) in accepted {
             let Some(request) = Self::to_order_request(&signal, trace_id) else {
                 continue;
             };
@@ -292,6 +335,7 @@ impl Orchestrator {
                     }
                 }
             }
+            let _ = provenance;
         }
 
         dispatched
@@ -301,7 +345,12 @@ impl Orchestrator {
     ///
     /// The arbiter is the only component that creates order requests; EAs and
     /// LLMs never do.
-    fn arbitrate(&self, signals: &[Signal], trace_id: TraceId, ts: i64) -> Vec<Signal> {
+    async fn arbitrate(
+        &self,
+        signals: &[Signal],
+        trace_id: TraceId,
+        tick: &Tick,
+    ) -> Vec<(Signal, Option<SignalProvenance>)> {
         let min_confidence = *self
             .min_confidence
             .lock()
@@ -313,8 +362,30 @@ impl Orchestrator {
                 Counters::bump(&self.counters.rejected_signals);
                 continue;
             }
-            if signal.confidence < min_confidence {
+            let provenance = if let Some(scoring) = &self.scoring {
+                let history = self.tick_history(&signal.symbol);
+                let context = ScoreContext {
+                    trace_id,
+                    ts: tick.ts,
+                    symbol: &signal.symbol,
+                    kind: signal.kind,
+                    ea_confidence: signal.confidence,
+                    tick: Some(tick),
+                    history: &history,
+                };
+                Some(scoring.score(&context).await)
+            } else {
+                None
+            };
+            let effective_confidence = provenance.as_ref().map_or(
+                signal.confidence,
+                crate::scoring::SignalProvenance::effective_confidence,
+            );
+            if effective_confidence < min_confidence {
                 Counters::bump(&self.counters.rejected_signals);
+                if let Some(provenance) = &provenance {
+                    self.audit_signal(trace_id, signal, tick.ts, Some(provenance), false);
+                }
                 continue;
             }
             let key = (signal.symbol.clone(), signal.kind);
@@ -324,8 +395,8 @@ impl Orchestrator {
             }
             seen.push(key);
             Counters::bump(&self.counters.signals);
-            self.audit_signal(trace_id, signal, ts);
-            out.push(signal.clone());
+            self.audit_signal(trace_id, signal, tick.ts, provenance.as_ref(), true);
+            out.push((signal.clone(), provenance));
         }
         out
     }
@@ -425,9 +496,16 @@ impl Orchestrator {
         self.audit_event(trace_id, "tick_dropped", &tick_json(tick));
     }
 
-    /// Audits a signal.
-    pub fn audit_signal(&self, trace_id: TraceId, signal: &Signal, ts: i64) {
-        let json = serde_json::json!({
+    /// Audits a signal, with its scoring provenance when present.
+    pub fn audit_signal(
+        &self,
+        trace_id: TraceId,
+        signal: &Signal,
+        ts: i64,
+        provenance: Option<&SignalProvenance>,
+        accepted: bool,
+    ) {
+        let mut json = serde_json::json!({
             "trace_id": trace_id.to_string(),
             "ts": ts,
             "ea": signal.ea,
@@ -437,7 +515,20 @@ impl Orchestrator {
             "sl": signal.sl,
             "tp": signal.tp,
             "rationale": signal.rationale,
+            "accepted": accepted,
         });
+        if let Some(provenance) = provenance {
+            if let Some(obj) = json.as_object_mut() {
+                obj.insert(
+                    "provenance".to_string(),
+                    serde_json::to_value(provenance).unwrap_or(serde_json::Value::Null),
+                );
+                obj.insert(
+                    "effective_confidence".to_string(),
+                    serde_json::json!(provenance.effective_confidence()),
+                );
+            }
+        }
         self.audit.record(AuditRow {
             table: "signals".into(),
             json: json.to_string(),

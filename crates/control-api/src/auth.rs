@@ -82,17 +82,37 @@ pub async fn require_bearer(
     request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
+    // Only stream endpoints may carry the token as a query parameter, so it
+    // is parsed from the request URI rather than extracted for every route.
+    let query = request.uri().query().and_then(|query| {
+        query.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key == "token").then(|| value.to_string())
+        })
+    });
     let header = request
         .headers()
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
-    let Some(header) = header else {
-        return AuthError::Missing.into_response();
-    };
-    match check_header(header, &token) {
-        Ok(_) => next.run(request).await,
-        Err(e) => e.into_response(),
+    if let Some(header) = header {
+        return match check_header(header, &token) {
+            Ok(_) => next.run(request).await,
+            Err(e) => e.into_response(),
+        };
     }
+    // Browser WebSockets cannot set an Authorization header, so a `token`
+    // query parameter is accepted for stream endpoints only. Never for the
+    // plain REST API, where the header is always available.
+    let is_stream = request.uri().path().ends_with("/events")
+        || request.uri().path().ends_with("/logs")
+        || request.uri().path().ends_with("/commands");
+    if is_stream && let Some(candidate) = query {
+        if constant_time_eq(candidate.as_bytes(), token.as_bytes()) {
+            return next.run(request).await;
+        }
+        return AuthError::Invalid.into_response();
+    }
+    AuthError::Missing.into_response()
 }
 
 #[cfg(test)]

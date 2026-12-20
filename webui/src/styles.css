@@ -1,0 +1,132 @@
+:root {
+  color-scheme: light;
+  --bg: #f4f5f7;
+  --surface: #ffffff;
+  --border: #d9dde3;
+  --text: #1c2330;
+  --muted: #647084;
+  --accent: #1f6feb;
+  --accent-fg: #ffffff;
+  --ok: #1a7f37;
+  --warn: #9a6700;
+  --bad: #cf222e;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+}
+
+button, input, select {
+  font: inherit;
+}
+
+input, select {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+button {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 12px;
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+}
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:disabled { opacity: 0.5; cursor: not-allowed; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+button.danger { border-color: var(--bad); color: var(--bad); }
+button.danger:hover:not(:disabled) { background: var(--bad); color: #fff; }
+
+.app { display: grid; grid-template-columns: 220px 1fr; min-height: 100vh; }
+
+.sidebar {
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  padding: 16px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.sidebar h1 { font-size: 16px; margin: 0 8px 12px; letter-spacing: 0.05em; }
+.sidebar small { color: var(--muted); margin: 0 8px 8px; display: block; }
+.sidebar button {
+  text-align: left;
+  border: none;
+  background: transparent;
+  padding: 8px 10px;
+  border-radius: 6px;
+}
+.sidebar button.active { background: #e7effd; color: var(--accent); font-weight: 600; }
+
+.main { padding: 20px 24px; display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.header h2 { margin: 0; font-size: 18px; }
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 14px 16px;
+}
+.card h3 { margin: 0 0 10px; font-size: 14px; font-weight: 600; }
+.card .hint { color: var(--muted); font-size: 12px; }
+
+.grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+.metric .label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
+.metric .value { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.metric .sub { color: var(--muted); font-size: 12px; }
+
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.spacer { flex: 1; }
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-size: 12px;
+  font-weight: 600;
+  background: #eef1f5;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.badge.ok { background: #e6f6ea; color: var(--ok); }
+.badge.warn { background: #fff4d6; color: var(--warn); }
+.badge.bad { background: #fde8ea; color: var(--bad); }
+
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { color: var(--muted); font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+td.mono, .mono { font-family: var(--mono); font-size: 12px; }
+.scroll { max-height: 340px; overflow: auto; }
+
+.field { display: flex; flex-direction: column; gap: 4px; min-width: 150px; }
+.field label { text-transform: capitalize; color: var(--muted); font-size: 12px; }
+.error { color: var(--bad); font-size: 13px; }
+.ok { color: var(--ok); font-size: 13px; }
+
+.chart { width: 100%; height: 320px; }
+
+.log-line { font-family: var(--mono); font-size: 12px; padding: 2px 0; }
+.log-line .lvl { display: inline-block; width: 44px; font-weight: 700; }
+.log-line .lvl.warn { color: var(--warn); }
+.log-line .lvl.error { color: var(--bad); }
+.log-line .lvl.info { color: var(--accent); }
+.log-line .lvl.debug { color: var(--muted); }
+
+.login { max-width: 420px; margin: 10vh auto; }
+.login .card { display: flex; flex-direction: column; gap: 12px; }

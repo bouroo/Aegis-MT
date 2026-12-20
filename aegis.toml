@@ -44,6 +44,30 @@ max_orders_per_window = 20
 # How long an arming stays valid, in milliseconds.
 arm_ttl_ms = 300000
 
+# M3 decision models: ONNX regime classifier and setup scorer.
+[decision]
+# Disabled by default; enabled requires models/manifest.json + .onnx files.
+enabled = false
+models_dir = "models"
+
+# M3 LLM router: advisory only, never authoritative. The API key comes from
+# AEGIS_LLM_API_KEY, never from this file.
+[llm]
+enabled = false
+provider = "ollama"                 # "ollama" or "openai"
+base_url = "http://127.0.0.1:11434"
+model = "aegis-advisor"
+timeout_ms = 10000
+max_calls = 1000                    # lifetime budget; 0 means unlimited
+failure_threshold = 3
+cooldown_ms = 30000
+
+# Arbiter weighted-scoring weights. Renormalized over the components present.
+[scoring]
+ea_weight = 0.6
+model_weight = 0.3
+llm_weight = 0.1
+
 [bridge]
 # The M2 MT5 bridge listener. Disabled unless enabled here; the EA dials in.
 # Keys are environment-only:

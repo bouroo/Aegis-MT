@@ -188,6 +188,106 @@ impl BridgeConfig {
     }
 }
 
+/// Decision-model configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DecisionConfig {
+    /// Whether the ONNX decision models score each tick.
+    pub enabled: bool,
+    /// Directory holding `manifest.json` and the versioned `.onnx` files.
+    pub models_dir: String,
+}
+
+impl Default for DecisionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            models_dir: "models".to_string(),
+        }
+    }
+}
+
+/// LLM router configuration. Secrets (the API key) are environment-only
+/// (`AEGIS_LLM_API_KEY`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LlmConfig {
+    /// Whether advisory calls are made at all.
+    pub enabled: bool,
+    /// `ollama` or `openai`.
+    pub provider: String,
+    /// Base URL of the provider.
+    pub base_url: String,
+    /// Model name.
+    pub model: String,
+    /// Per-call timeout, in milliseconds.
+    pub timeout_ms: u64,
+    /// Lifetime call budget; zero means unlimited.
+    pub max_calls: u64,
+    /// Consecutive failures that open the circuit breaker.
+    pub failure_threshold: u32,
+    /// Breaker cooldown, in milliseconds.
+    pub cooldown_ms: u64,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: "ollama".to_string(),
+            base_url: "http://127.0.0.1:11434".to_string(),
+            model: "aegis-advisor".to_string(),
+            timeout_ms: 10_000,
+            max_calls: 1_000,
+            failure_threshold: 3,
+            cooldown_ms: 30_000,
+        }
+    }
+}
+
+impl LlmConfig {
+    /// Reads the provider API key from the environment.
+    #[must_use]
+    pub fn api_key(&self) -> Option<String> {
+        std::env::var("AEGIS_LLM_API_KEY")
+            .ok()
+            .filter(|key| !key.is_empty())
+    }
+
+    /// The router budget this configuration describes.
+    #[must_use]
+    pub fn budget(&self) -> llm_router::RouterBudget {
+        llm_router::RouterBudget {
+            timeout: std::time::Duration::from_millis(self.timeout_ms),
+            max_calls: (self.max_calls > 0).then_some(self.max_calls),
+            failure_threshold: self.failure_threshold.max(1),
+            cooldown: std::time::Duration::from_millis(self.cooldown_ms),
+        }
+    }
+}
+
+/// Weights for the arbiter's weighted confidence score.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScoringConfig {
+    /// Weight of the EA's own confidence.
+    pub ea_weight: f64,
+    /// Weight of the decision-model score.
+    pub model_weight: f64,
+    /// Weight of the LLM advisory confidence.
+    pub llm_weight: f64,
+}
+
+impl Default for ScoringConfig {
+    fn default() -> Self {
+        Self {
+            ea_weight: 0.6,
+            model_weight: 0.3,
+            llm_weight: 0.1,
+        }
+    }
+}
+
 /// The daemon's full configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AegisConfig {
@@ -206,6 +306,12 @@ pub struct AegisConfig {
     pub risk: RiskConfig,
     #[serde(default)]
     pub bridge: BridgeConfig,
+    #[serde(default)]
+    pub decision: DecisionConfig,
+    #[serde(default)]
+    pub llm: LlmConfig,
+    #[serde(default)]
+    pub scoring: ScoringConfig,
     /// How long an arming stays valid, in milliseconds.
     #[serde(default = "default_arm_ttl_ms")]
     pub arm_ttl_ms: i64,
@@ -225,6 +331,9 @@ impl Default for AegisConfig {
             audit: AuditConfig::default(),
             risk: RiskConfig::default(),
             bridge: BridgeConfig::default(),
+            decision: DecisionConfig::default(),
+            llm: LlmConfig::default(),
+            scoring: ScoringConfig::default(),
             arm_ttl_ms: default_arm_ttl_ms(),
         }
     }
@@ -343,6 +452,77 @@ impl AegisConfig {
                         )));
                     }
                 },
+                "decision" => match field {
+                    "enabled" => {
+                        self.decision.enabled = value.parse().map_err(|_| {
+                            ConfigError::Invalid(format!(
+                                "decision.enabled must be a bool in {key}"
+                            ))
+                        })?;
+                    }
+                    "models_dir" => self.decision.models_dir = value,
+                    other => {
+                        return Err(ConfigError::Invalid(format!(
+                            "unknown decision option {other:?} in {key}"
+                        )));
+                    }
+                },
+                "llm" => match field {
+                    "enabled" => {
+                        self.llm.enabled = value.parse().map_err(|_| {
+                            ConfigError::Invalid(format!("llm.enabled must be a bool in {key}"))
+                        })?;
+                    }
+                    "provider" => self.llm.provider = value,
+                    "base_url" => self.llm.base_url = value,
+                    "model" => self.llm.model = value,
+                    "timeout_ms" => {
+                        self.llm.timeout_ms = value.parse().map_err(|_| {
+                            ConfigError::Invalid(format!(
+                                "llm.timeout_ms must be a number in {key}"
+                            ))
+                        })?;
+                    }
+                    "max_calls" => {
+                        self.llm.max_calls = value.parse().map_err(|_| {
+                            ConfigError::Invalid(format!("llm.max_calls must be a number in {key}"))
+                        })?;
+                    }
+                    "failure_threshold" => {
+                        self.llm.failure_threshold = value.parse().map_err(|_| {
+                            ConfigError::Invalid(format!(
+                                "llm.failure_threshold must be a number in {key}"
+                            ))
+                        })?;
+                    }
+                    "cooldown_ms" => {
+                        self.llm.cooldown_ms = value.parse().map_err(|_| {
+                            ConfigError::Invalid(format!(
+                                "llm.cooldown_ms must be a number in {key}"
+                            ))
+                        })?;
+                    }
+                    other => {
+                        return Err(ConfigError::Invalid(format!(
+                            "unknown llm option {other:?} in {key}"
+                        )));
+                    }
+                },
+                "scoring" => {
+                    let parsed: f64 = value.parse().map_err(|_| {
+                        ConfigError::Invalid(format!("scoring.{field} must be a number in {key}"))
+                    })?;
+                    match field {
+                        "ea_weight" => self.scoring.ea_weight = parsed,
+                        "model_weight" => self.scoring.model_weight = parsed,
+                        "llm_weight" => self.scoring.llm_weight = parsed,
+                        other => {
+                            return Err(ConfigError::Invalid(format!(
+                                "unknown scoring option {other:?} in {key}"
+                            )));
+                        }
+                    }
+                }
                 "risk" => {
                     let parsed: f64 = value.parse().map_err(|_| {
                         ConfigError::Invalid(format!("risk.{field} must be a number in {key}"))
@@ -404,6 +584,38 @@ impl AegisConfig {
         }
         if self.arm_ttl_ms <= 0 {
             return Err(ConfigError::Invalid("arm_ttl_ms must be positive".into()));
+        }
+        if self.decision.enabled && self.decision.models_dir.trim().is_empty() {
+            return Err(ConfigError::Invalid(
+                "decision.models_dir must not be empty when decision models are enabled".into(),
+            ));
+        }
+        if self.llm.enabled && !matches!(self.llm.provider.as_str(), "ollama" | "openai") {
+            return Err(ConfigError::Invalid(format!(
+                "llm.provider {:?} is not supported (expected ollama or openai)",
+                self.llm.provider
+            )));
+        }
+        if self.llm.enabled && self.llm.timeout_ms == 0 {
+            return Err(ConfigError::Invalid(
+                "llm.timeout_ms must be positive when the LLM router is enabled".into(),
+            ));
+        }
+        if self.scoring.ea_weight < 0.0
+            || self.scoring.model_weight < 0.0
+            || self.scoring.llm_weight < 0.0
+        {
+            return Err(ConfigError::Invalid(
+                "scoring weights must not be negative".into(),
+            ));
+        }
+        if self.scoring.ea_weight == 0.0
+            && self.scoring.model_weight == 0.0
+            && self.scoring.llm_weight == 0.0
+        {
+            return Err(ConfigError::Invalid(
+                "at least one scoring weight must be positive".into(),
+            ));
         }
         if self.bridge.enabled && self.bridge.bind.parse::<std::net::SocketAddr>().is_err() {
             return Err(ConfigError::Invalid(format!(
@@ -501,6 +713,33 @@ max_order_lots = 2.5
         let mut config = AegisConfig::default();
         config.bridge.enabled = true;
         config.bridge.bind = "not-an-address".into();
+        assert!(matches!(config.validate(), Err(ConfigError::Invalid(_))));
+    }
+
+    #[test]
+    fn decision_and_llm_default_to_disabled() {
+        let config = AegisConfig::default();
+        assert!(!config.decision.enabled);
+        assert_eq!(config.decision.models_dir, "models");
+        assert!(!config.llm.enabled);
+        assert_eq!(config.llm.provider, "ollama");
+        assert!((config.scoring.ea_weight - 0.6).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn rejects_an_unknown_llm_provider() {
+        let mut config = AegisConfig::default();
+        config.llm.enabled = true;
+        config.llm.provider = "unknown".into();
+        assert!(matches!(config.validate(), Err(ConfigError::Invalid(_))));
+    }
+
+    #[test]
+    fn rejects_all_zero_scoring_weights() {
+        let mut config = AegisConfig::default();
+        config.scoring.ea_weight = 0.0;
+        config.scoring.model_weight = 0.0;
+        config.scoring.llm_weight = 0.0;
         assert!(matches!(config.validate(), Err(ConfigError::Invalid(_))));
     }
 
