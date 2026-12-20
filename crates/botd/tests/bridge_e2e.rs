@@ -125,7 +125,7 @@ async fn bridge_tick_is_recorded_and_a_later_replay_uses_it() {
     }
 
     // Drain the audit writer before opening a fresh reader.
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    daemon.audit.flush().unwrap();
     let audit = AuditStore::open(&db).unwrap();
     let recorded = audit.read_ticks(Some("EURUSD")).unwrap();
     assert_eq!(recorded.len(), 1, "the bridge tick must be recorded once");
@@ -198,7 +198,7 @@ async fn bridge_signal_flows_through_arbiter_and_risk() {
     // The signal was attributed to the authenticated client id.
     assert_eq!(daemon.orchestrator.positions()[0].symbol, "EURUSD");
 
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    daemon.audit.flush().unwrap();
     let audit = AuditStore::open(&db).unwrap();
     let signals = audit.query(Some("signals"), Some(10), None).unwrap();
     assert_eq!(signals.len(), 1);
