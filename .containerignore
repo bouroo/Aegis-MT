@@ -1,0 +1,23 @@
+# Keep build contexts small and exclude local secrets/runtime state.
+target/
+.git/
+.gitignore
+**/*.db
+**/*.db-wal
+**/*.db-shm
+aegis-smoke.toml
+.env
+webui/node_modules/
+webui/src/
+webui/package.json
+webui/package-lock.json
+webui/tsconfig.json
+webui/vite.config.ts
+webui/index.html
+data/
+kilo/
+.kilo/
+.kilocode/
+.vscode/
+.idea/
+*.log

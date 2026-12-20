@@ -26,8 +26,11 @@ mq5/AegisBridge.mq5               the M2 MT5 bridge client (outbound dial)
 webui/                            the M4 React + Vite + TypeScript UI (dist embedded)
 crates/gpui-app/                  the M5 GPUI desktop client (aegis-desktop)
 models/                           the M3 ONNX decision models and manifest
-strategies/samples/ema_cross.ts   the sample strategy
+strategies/samples/               sample strategies (EMA cross, RSI reversion, Bollinger breakout, momentum)
+Containerfile                     self-hosted OCI image for the daemon
+compose.yaml                      self-hosted single-service Compose stack
 docs/ARCHITECTURE.md               the pipeline, stage by stage
+docs/DEPLOYMENT.md                 self-hosted container deployment notes
 docs/BRIDGE_PROTOCOL.md            the M2 MT5 bridge contract
 ```
 
@@ -125,6 +128,22 @@ Strategies emit **signals**, never orders. The arbiter gates them on
 confidence and removes duplicates, the risk engine has the final say, and only
 the orchestrator creates an order request.
 
+### Sample strategies
+
+`strategies/samples/` contains four self-contained examples, each loadable via
+`botctl validate --strategy <path>` and selected with `[strategy].path`:
+
+| File | Logic |
+| --- | --- |
+| `ema_cross.ts` | EMA(5)/EMA(20) crossover, long-only |
+| `rsi_reversion.ts` | RSI(14) mean reversion: long below 30, exit above 70 |
+| `bollinger_breakout.ts` | 20-period, 2σ Bollinger breakout with middle-band reversion exit |
+| `momentum_breakout.ts` | 30-tick high/low breakout with a minimum percentage move |
+
+All samples use the `EURUSD`/`GBPUSD` symbols named at the top of the file;
+change the `SYMBOL` constant and the `aegis.subscribe` call to run them on
+another symbol.
+
 ## The risk engine
 
 The engine is a pure function — no I/O, no clock, no async — so it can be
@@ -200,6 +219,28 @@ Every stage writes to SQLite (`data/aegis.db` by default) under one `TraceId`:
 botctl audit --table signals --limit 10
 botctl audit --trace-id 01J...
 ```
+
+## Self-hosted deployment
+
+Build and run the daemon with Podman or Docker:
+
+```sh
+cp .env.example .env
+# edit .env: at minimum set AEGIS_API_TOKEN (and bridge keys when enabled)
+docker compose up --build -d
+curl -fsS http://127.0.0.1:8080/healthz
+```
+
+The image runs `botd` as an unprivileged user, stores the audit SQLite database
+in the `/data` volume, embeds the WebUI, and exposes REST/WS (`8080`), gRPC
+(`8081`), and the bridge port (`8090`) on localhost by default. Set
+`AEGIS_BIND_ADDR`, `AEGIS_GRPC_BIND_ADDR`, or `AEGIS_BRIDGE_BIND_ADDR` to
+change host exposure; put a TLS reverse proxy or WireGuard in front for remote
+access. `AEGIS__*` overrides in compose configure the strategy, decision models,
+and bridge inside the container.
+
+See `docs/DEPLOYMENT.md` for build details, secrets, backups, and bridge tunnel
+notes.
 
 ## WebUI (M4)
 
