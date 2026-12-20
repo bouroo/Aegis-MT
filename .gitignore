@@ -32,3 +32,6 @@ rustc-ice-*.txt
 # Local configuration with secrets
 aegis-smoke.toml
 .env
+
+# WebUI dependencies (dist is committed for embedding)
+webui/node_modules/

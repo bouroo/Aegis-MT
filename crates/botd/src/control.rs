@@ -42,11 +42,17 @@ pub struct DaemonControlService {
     version: String,
     bridge_enabled: bool,
     bridge_bind: String,
+    decision_enabled: bool,
+    decision_models_dir: String,
+    llm_enabled: bool,
+    llm_provider: String,
+    scoring: crate::config::ScoringConfig,
 }
 
 impl DaemonControlService {
     /// Builds the control service.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         orchestrator: Arc<Orchestrator>,
         audit: Arc<AuditStore>,
@@ -55,6 +61,11 @@ impl DaemonControlService {
         arm_token: Option<String>,
         bridge_enabled: bool,
         bridge_bind: String,
+        decision_enabled: bool,
+        decision_models_dir: String,
+        llm_enabled: bool,
+        llm_provider: String,
+        scoring: crate::config::ScoringConfig,
     ) -> Arc<Self> {
         let (events, _) = broadcast::channel(1024);
         let (logs, _) = broadcast::channel(1024);
@@ -70,6 +81,11 @@ impl DaemonControlService {
             version: env!("CARGO_PKG_VERSION").to_string(),
             bridge_enabled,
             bridge_bind,
+            decision_enabled,
+            decision_models_dir,
+            llm_enabled,
+            llm_provider,
+            scoring,
         })
     }
 
@@ -95,6 +111,23 @@ impl DaemonControlService {
             "bridge": {
                 "enabled": self.bridge_enabled,
                 "bind": self.bridge_bind,
+            },
+            "decision": {
+                "enabled": self.decision_enabled,
+                "models_dir": self.decision_models_dir,
+                "llm_provider": self.orchestrator
+                    .scoring()
+                    .and_then(|s| s.llm_provider().map(str::to_string)),
+                "llm_enabled": self.llm_enabled,
+                "llm_provider_config": self.llm_provider,
+                "model_loaded": self.orchestrator
+                    .scoring()
+                    .is_some_and(|s| s.has_models()),
+                "scoring": {
+                    "ea_weight": self.scoring.ea_weight,
+                    "model_weight": self.scoring.model_weight,
+                    "llm_weight": self.scoring.llm_weight,
+                },
             },
             "risk": {
                 "min_confidence": risk.min_confidence,

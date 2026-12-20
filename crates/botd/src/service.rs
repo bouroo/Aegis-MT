@@ -17,6 +17,59 @@ use crate::bridge;
 use crate::config::AegisConfig;
 use crate::control::DaemonControlService;
 use crate::orchestrator::Orchestrator;
+use crate::scoring::{ScoringEngine, ScoringWeights};
+
+/// Builds the scoring engine described by the configuration.
+///
+/// A configured-but-unloadable decision model or LLM provider is a startup
+/// error: the daemon must not silently run without a component the operator
+/// enabled. With both disabled, the engine reduces to the EA confidence.
+fn build_scoring(
+    config: &AegisConfig,
+    audit: Arc<AuditStore>,
+) -> anyhow::Result<Arc<ScoringEngine>> {
+    let models = if config.decision.enabled {
+        let dir = Path::new(&config.decision.models_dir);
+        Some(
+            decision_models::load(dir)
+                .map_err(|e| anyhow::anyhow!("cannot load decision models: {e}"))?,
+        )
+    } else {
+        None
+    };
+
+    let llm = if config.llm.enabled {
+        let budget = config.llm.budget();
+        let provider: Arc<dyn llm_router::LlmProvider> = match config.llm.provider.as_str() {
+            "ollama" => Arc::new(llm_router::OllamaProvider::new(
+                config.llm.base_url.clone(),
+                config.llm.model.clone(),
+                budget.timeout,
+            )),
+            "openai" => Arc::new(llm_router::OpenAiProvider::new(
+                config.llm.base_url.clone(),
+                config.llm.model.clone(),
+                config.llm.api_key(),
+                budget.timeout,
+            )),
+            other => {
+                return Err(anyhow::anyhow!(
+                    "unsupported llm.provider {other:?} (expected ollama or openai)"
+                ));
+            }
+        };
+        Some(Arc::new(llm_router::LlmRouter::new(provider, budget)))
+    } else {
+        None
+    };
+
+    Ok(Arc::new(ScoringEngine::new(
+        models,
+        llm,
+        ScoringWeights::from(&config.scoring),
+        audit,
+    )))
+}
 
 /// The running daemon.
 pub struct Daemon {
@@ -54,11 +107,15 @@ impl Daemon {
             Box::new(mt5_gateway::clock::SystemClock),
         );
 
-        let orchestrator = Arc::new(Orchestrator::new(
-            Arc::clone(&backend),
-            Arc::clone(&audit),
-            config.risk_limits(),
-        ));
+        let scoring = build_scoring(&config, Arc::clone(&audit))?;
+        let orchestrator = Arc::new(
+            Orchestrator::new(
+                Arc::clone(&backend),
+                Arc::clone(&audit),
+                config.risk_limits(),
+            )
+            .with_scoring(scoring),
+        );
 
         let arm = Arc::new(ArmStateMachine::new(
             config.mode,
@@ -76,6 +133,11 @@ impl Daemon {
             crate::config::arm_confirm_token(),
             config.bridge.enabled,
             config.bridge.bind.clone(),
+            config.decision.enabled,
+            config.decision.models_dir.clone(),
+            config.llm.enabled,
+            config.llm.provider.clone(),
+            config.scoring.clone(),
         );
 
         Ok(Self {

@@ -71,9 +71,14 @@ pub fn router(service: Arc<dyn crate::service::ControlService>, token: &str) -> 
         crate::auth::require_bearer,
     ));
 
+    // The WebUI shell and its static assets are public; all data comes from
+    // the bearer-guarded API above.
     Router::new()
         .merge(api)
         .route("/healthz", get(healthz))
+        .route("/ui", get(crate::webui::serve_asset))
+        .route("/ui/", get(crate::webui::serve_asset))
+        .route("/ui/{*path}", get(crate::webui::serve_asset))
         .with_state(state)
 }
 

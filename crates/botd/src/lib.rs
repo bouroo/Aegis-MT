@@ -10,12 +10,14 @@ pub mod bridge;
 pub mod config;
 pub mod control;
 pub mod orchestrator;
+pub mod scoring;
 pub mod service;
 
 pub use arm::{ArmState, ArmStateMachine};
 pub use audit::{AuditError, AuditRow, AuditStore};
 pub use backend_factory::{BackendFactory, build_backend};
-pub use config::{AegisConfig, ConfigError};
+pub use config::{AegisConfig, ConfigError, DecisionConfig, LlmConfig, ScoringConfig};
 pub use control::{DaemonControlService, RiskPatch};
 pub use orchestrator::{Orchestrator, PipelineCounters};
+pub use scoring::{ModelProvenance, ScoringEngine, ScoringWeights, SignalProvenance};
 pub use service::Daemon;

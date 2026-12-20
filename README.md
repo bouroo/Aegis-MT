@@ -23,6 +23,9 @@ crates/
   botd/            orchestrator, config, audit store, arm state, binaries
   botctl/          the command-line client
 mq5/AegisBridge.mq5               the M2 MT5 bridge client (outbound dial)
+webui/                            the M4 React + Vite + TypeScript UI (dist embedded)
+crates/gpui-app/                  the M5 GPUI desktop client (aegis-desktop)
+models/                           the M3 ONNX decision models and manifest
 strategies/samples/ema_cross.ts   the sample strategy
 docs/ARCHITECTURE.md               the pipeline, stage by stage
 docs/BRIDGE_PROTOCOL.md            the M2 MT5 bridge contract
@@ -198,15 +201,71 @@ botctl audit --table signals --limit 10
 botctl audit --trace-id 01J...
 ```
 
+## WebUI (M4)
+
+`botd` embeds the built React/Vite UI and serves it at `/ui` on the REST
+listener. The shell and static assets are public; every API call the UI makes
+is still bearer-token guarded. Open `http://127.0.0.1:8080/ui/`, enter
+`AEGIS_API_TOKEN`, and use the dashboard (status, positions, pause/resume/
+flatten, live arming, chart), configuration (risk limits), backtest
+(validate + run), audit trail, and log/event streams.
+
+Rebuild the embedded assets after changing the UI:
+
+```sh
+cd webui
+npm install
+npm run build   # tsc --noEmit && vite build into webui/dist
+```
+
+## Decision models and the LLM router (M3)
+
+Set `[decision].enabled = true` to score signals with the two ONNX models in
+`models/` (`regime_v1.onnx`, `setup_v1.onnx`, manifest version `1.0.0`). The
+models share an eight-feature pipeline over each symbol's last 40 ticks; the
+test suite asserts a rising market classifies as `trending_up` and a flat one
+as `ranging`. Regenerate the committed models with
+`python3 scripts/generate_onnx_models.py` (requires `onnx` and `numpy`).
+
+Set `[llm].enabled = true` and choose `provider = "ollama"` or `"openai"`
+(`base_url`, `model`, and for OpenAI the `AEGIS_LLM_API_KEY` environment
+variable). Calls are bounded by a timeout, a lifetime call budget, and a
+circuit breaker; output is parsed strictly as an advisory JSON object and
+rejected otherwise. The prompt includes recent signals, risk decisions, orders,
+and fills for the symbol from the audit store.
+
+The arbiter combines EA confidence, model score, and advisory confidence with
+`[scoring]` weights, renormalized over the inputs present for each signal. The
+weighted confidence is gated against `min_confidence`, and every input, weight,
+model version, regime, and advisory lands on the signal's audit row (plus a
+`decision_model` event and an `advisories` row).
+
+## Desktop client (M5)
+
+`aegis-desktop` is the GPUI client. With no flags it starts a dry-run daemon
+in-process and opens the window with status, chart, decision traces, and
+kill-switch controls (pause, resume, flatten, arm/disarm, risk configuration).
+`--connect http://127.0.0.1:8080` drives a running daemon instead; the bearer
+token comes from `AEGIS_API_TOKEN`.
+
+```sh
+cargo run -p gpui-app --bin aegis-desktop -- --config aegis.toml
+AEGIS_API_TOKEN="$AEGIS_API_TOKEN" cargo run -p gpui-app --bin aegis-desktop -- \
+  --connect http://127.0.0.1:8080
+```
+
+The client library (`crates/gpui-app/src/client.rs`) is headless-testable; the
+test suite covers both connection modes against real daemons and REST fixtures.
+
 ## Milestones
 
 | Milestone | Status |
 | --- | --- |
 | M1 — core vertical slice | done |
 | M2 — MT5 bridge (MQ5 EA, HMAC auth, replay recording) | done |
-| M3 — ONNX decision models and the LLM router | designed, not started |
-| M4 — embedded React WebUI | designed, not started |
-| M5 — GPUI desktop client | designed, not started |
+| M3 — ONNX decision models and the LLM router | done |
+| M4 — embedded React WebUI | done |
+| M5 — GPUI desktop client | done |
 
 See `docs/ARCHITECTURE.md` for the full design and `docs/BRIDGE_PROTOCOL.md`
 for the M2 bridge contract.
