@@ -292,6 +292,7 @@ dependencies = [
  "domain",
  "js-ea-runtime",
  "mt5-gateway",
+ "postcard",
  "risk-engine",
  "rusqlite",
  "serde",
@@ -1289,6 +1290,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "domain",
+ "getrandom 0.3.4",
  "hex",
  "hmac",
  "postcard",
