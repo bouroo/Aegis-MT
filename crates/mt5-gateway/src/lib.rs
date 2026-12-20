@@ -17,6 +17,12 @@ pub use auth::{
     verify_challenge_response, verify_frame_mac,
 };
 pub use backend::{Backend, BackendError, BackendKind, FillReport, HealthStatus};
+pub use bridge::{
+    AcceptedPeer, BridgeAccount, BridgeBar, BridgeConnection, BridgeError, BridgeErrorPayload,
+    BridgeKeys, BridgeListener, BridgeMessage, BridgeOrderUpdate, BridgeSide, BridgeSignal,
+    BridgeSignalKind, BridgeTick, Challenge, ChallengeResponse, ClientIdentity,
+    DEFAULT_CAPABILITIES, Hello, HelloAck, Reject, dial, server_handshake_with_nonce,
+};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use codec::{Frame, FrameCodec, FrameDecodeError, FrameEncodeError};
 pub use dry_run::{DryRunBackend, SeededRng, SlippageModel};
