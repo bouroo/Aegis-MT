@@ -1,9 +1,10 @@
 # Bridge protocol (M2 contract)
 
 This document specifies the wire protocol between `botd` and the MetaTrader 5
-Expert Advisor. The framing and authentication primitives are implemented and
-tested in M1 (`crates/mt5-gateway/src/codec.rs` and `auth.rs`); the listener
-and the EA client land in M2.
+Expert Advisor. The framing and authentication primitives landed in M1
+(`crates/mt5-gateway/src/codec.rs` and `auth.rs`); M2 adds the authenticated
+listener and bridge runtime (`crates/mt5-gateway/src/bridge/`,
+`crates/botd/src/bridge.rs`) and the outbound client `mq5/AegisBridge.mq5`.
 
 ## Topology
 
@@ -75,19 +76,57 @@ botd  → EA    ready        (or "reject")
 ```
 
 `session_key` and `frame_key` are 32-byte keys, provisioned out of band and
-never written to disk in the clear.
+never written to disk in the clear. `botd` reads them from
+`AEGIS_BRIDGE_SESSION_KEY` and `AEGIS_BRIDGE_FRAME_KEY` (64 hex chars each);
+the EA receives them as chart inputs and does not persist them itself.
+
+`Ready` is authenticated with the frame MAC. The client verifies it before
+trusting the connection, so both sides prove possession of the frame key.
 
 ### Per-frame MAC
 
-Every frame after the handshake carries a MAC:
+Every frame after the handshake is on the wire as:
 
 ```
-mac = HMAC-SHA256(frame_key, seq || ts || payload)
++--------+--------------------------+------------------+
+| length |    postcard envelope     |  MAC (32 bytes)  |
+| u32 BE | seq, ts, payload: Vec<u8>|  HMAC-SHA256     |
++--------+--------------------------+------------------+
 ```
 
-with `seq` as 8 big-endian bytes, `ts` as 8 big-endian bytes, and `payload`
-as the raw envelope bytes. The MAC covers the length prefix too, so a length
-change is detected as well.
+```
+mac = HMAC-SHA256(frame_key, seq_be64 || ts_be64 || wire_frame)
+```
+
+where `wire_frame` is the 4-byte length prefix followed by the envelope bytes
+(not including the MAC). The MAC therefore covers the length prefix as well as
+the envelope, so any length or content change is detected.
+
+Message payloads are postcard-encoded `BridgeMessage` values. Postcard uses
+unsigned LEB128 varints, zigzag for signed integers (including `ts`), raw
+little-endian IEEE-754 for `f64`, and length-prefixed UTF-8 for strings.
+Variant indices are pinned and covered by golden vectors in
+`crates/mt5-gateway/src/bridge/tests.rs`:
+
+| Index | Variant | Direction |
+| --- | --- | --- |
+| 0 | `Hello` | botd → EA: `protocol_version: u16`, `capabilities: u32` |
+| 1 | `HelloAck` | EA → botd: `client_id`, `ea_version` |
+| 2 | `Challenge` | botd → EA: `nonce: [u8; 16]` |
+| 3 | `ChallengeResponse` | EA → botd: `mac: [u8; 32]` |
+| 4 | `Ready` | botd → EA (unit) |
+| 5 | `Reject` | botd → EA: `reason` |
+| 6 | `Tick` | both: `ts: i64`, `symbol`, `bid`, `ask`, `volume` |
+| 7 | `Bar` | botd → EA: OHLC + `volume` |
+| 8 | `OrderUpdate` | botd → EA: order id, symbol, side, volume, price, state |
+| 9 | `Account` | botd → EA: balance, equity, margin, free margin |
+| 10 | `Signal` | EA → botd: symbol, kind, confidence, optional SL/TP/rationale |
+| 11 | `Heartbeat` | both (unit) |
+| 12 | `Error` | both: `code`, `message` |
+
+`DEFAULT_CAPABILITIES` currently advertises ticks, signals, and heartbeats
+(`0x31`); bars, order updates and account snapshots have wire types but no
+daemon handler yet.
 
 Verification is constant-time. `crates/mt5-gateway/src/auth.rs` provides
 `verify_frame_mac` and `verify_challenge_response`, both of which compare in
@@ -108,20 +147,22 @@ known limitation, not an oversight; M2's validation checklist includes
 confirming the broker's `SocketConnect` allowlist behaviour and documenting
 the recommended tunnel.
 
-## Message types
+## Message types and daemon behaviour
 
-M2 will define these payloads. The framing and authentication around them are
-already fixed.
+The M2 daemon handles, from an authenticated peer:
 
-| Direction | Message | Payload |
-| --- | --- | --- |
-| botd → EA | `tick` | symbol, bid, ask, volume, server time |
-| botd → EA | `bar` | symbol, OHLC, volume, period, server time |
-| botd → EA | `order_update` | order id, symbol, side, volume, price, state |
-| botd → EA | `account` | balance, equity, margin, free margin |
-| EA → botd | `signal` | symbol, kind, confidence, optional SL/TP, rationale |
-| EA → botd | `heartbeat` | EA liveness |
-| both | `error` | code, message |
+- `Tick` — published to the active backend for pricing, run through loaded EAs,
+  and recorded into the `ticks` table (the replay source) in arrival order.
+- `Signal` — priced against the last recorded quote for its symbol and passed
+  through the arbiter, risk engine, and dispatch. Attributed to the
+  authenticated `client_id`. Dropped, not dispatched, if no quote is known.
+- `Heartbeat` — accepted; liveness is the MAC-verified frame itself. The
+  daemon sends its own `Heartbeat` after 5 seconds of idle.
+- `Error` — logged.
+
+Handshake failures and frame/MAC/sequence violations close only that peer; the
+listener keeps accepting. One peer is served at a time; the next authenticates
+after the previous disconnects.
 
 The EA's outbound messages are the *candidate* direction. The EA never sees
 order objects, account credentials, or raw backend handles — it emits signals,
@@ -131,8 +172,23 @@ by the sandbox, which exposes no backend handle.
 
 ## M2 validation checklist
 
-- Confirm the broker's `SocketConnect` allowlist behaviour on a demo account.
-- Confirm the tunnel (WireGuard or stunnel) survives a reconnect.
-- Measure the round-trip latency added by the tunnel.
-- Confirm the MQ5 client matches the golden frame vectors byte for byte.
-- Confirm replay recording writes the `ticks` table in the expected order.
+Covered by automated tests in this repository:
+
+- [x] MQ5 client encoders match the golden message/frame/MAC vectors byte for
+  byte (`golden_mq5_*` tests in `crates/mt5-gateway/src/bridge/tests.rs`).
+- [x] Replay recording writes the `ticks` table in arrival order
+  (`bridge_tick_is_recorded_and_a_later_replay_uses_it` in
+  `crates/botd/tests/bridge_e2e.rs`).
+- [x] Handshake, MAC, replay-sequence, oversized-frame, and unauthenticated
+  peer rejection (`crates/mt5-gateway/src/bridge/tests.rs`,
+  `crates/botd/tests/bridge_e2e.rs`).
+- [x] The MQ5 client's encoder order matches the golden bytes by inspection;
+  `mq5/AegisBridge.mq5` cannot be compiled in CI (no MetaTrader 5 terminal).
+
+Requires a live MT5 demo terminal (not available in CI):
+
+- [ ] Confirm the broker's `SocketConnect` allowlist behaviour on a demo account.
+- [ ] Confirm the tunnel (WireGuard or stunnel) survives a reconnect.
+- [ ] Measure the round-trip latency added by the tunnel.
+- [ ] Run `mq5/AegisBridge.mq5` against `botd` on a demo account and confirm
+  `botctl status` and the audit tables show the bridge's ticks and signals.

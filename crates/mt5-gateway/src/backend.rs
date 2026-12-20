@@ -68,4 +68,8 @@ pub trait Backend: Send + Sync {
 
     /// Next market tick, if the backend is streaming one.
     async fn next_tick(&self) -> Result<Option<Tick>, BackendError>;
+
+    /// Publishes a quote received from an external feed, such as the M2
+    /// bridge. Backends that derive prices from their own stream ignore it.
+    fn publish_tick(&self, _tick: &Tick) {}
 }

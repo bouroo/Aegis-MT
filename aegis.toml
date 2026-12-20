@@ -43,3 +43,11 @@ max_orders_per_window = 20
 
 # How long an arming stays valid, in milliseconds.
 arm_ttl_ms = 300000
+
+[bridge]
+# The M2 MT5 bridge listener. Disabled unless enabled here; the EA dials in.
+# Keys are environment-only:
+#   AEGIS_BRIDGE_SESSION_KEY  — 32-byte HMAC key for the challenge-response (64 hex)
+#   AEGIS_BRIDGE_FRAME_KEY    — 32-byte HMAC key for per-frame MACs (64 hex)
+enabled = false
+bind = "127.0.0.1:8090"

@@ -39,7 +39,7 @@ async fn main() -> anyhow::Result<()> {
     let config = AegisConfig::load(&args.config)?;
     tracing::info!(mode = config.mode.as_str(), "starting botd");
 
-    let daemon = Daemon::new(config)?;
+    let daemon = Arc::new(Daemon::new(config)?);
 
     if args.replay {
         let ticks = daemon.run_replay(args.max_ticks).await;
@@ -66,6 +66,9 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!(%rest_addr, %grpc_addr, "serving the control API");
 
+    let bridge_handle = Arc::clone(&daemon);
+    let bridge = tokio::spawn(async move { bridge_handle.serve_bridge(shutdown_signal()).await });
+
     let rest = tokio::spawn(control_api::serve_rest(
         rest_addr,
         Arc::clone(&service),
@@ -81,6 +84,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::select! {
         result = rest => result??,
         result = grpc => result??,
+        result = bridge => result??,
     }
     Ok(())
 }

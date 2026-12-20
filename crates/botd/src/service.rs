@@ -13,6 +13,7 @@ use tokio::sync::broadcast;
 
 use crate::arm::ArmStateMachine;
 use crate::audit::AuditStore;
+use crate::bridge;
 use crate::config::AegisConfig;
 use crate::control::DaemonControlService;
 use crate::orchestrator::Orchestrator;
@@ -73,6 +74,8 @@ impl Daemon {
             Arc::clone(&arm),
             Arc::clone(&loader),
             crate::config::arm_confirm_token(),
+            config.bridge.enabled,
+            config.bridge.bind.clone(),
         );
 
         Ok(Self {
@@ -166,6 +169,40 @@ impl Daemon {
             }
         }
         processed
+    }
+
+    /// Processes one quote received from the M2 bridge: updates the backend's
+    /// quote, runs loaded EAs, and feeds the orchestrator (which records the
+    /// tick into the replay source).
+    pub async fn ingest_bridge_tick(&self, tick: &Tick) -> anyhow::Result<Vec<domain::Signal>> {
+        self.backend.publish_tick(tick);
+        Ok(self.process_tick(tick).await)
+    }
+
+    /// Last quote recorded for a symbol.
+    #[must_use]
+    pub fn latest_tick(&self, symbol: &str) -> Option<Tick> {
+        self.orchestrator.latest_tick(symbol)
+    }
+
+    /// Serves the M2 bridge listener when `[bridge].enabled` is set.
+    ///
+    /// # Errors
+    /// Returns an error when the bridge is enabled but its bind address or
+    /// keys are invalid.
+    pub async fn serve_bridge(
+        self: &Arc<Self>,
+        shutdown: impl std::future::Future<Output = ()> + Send,
+    ) -> anyhow::Result<()> {
+        if !self.config.bridge.enabled {
+            std::future::pending::<()>().await;
+            return Ok(());
+        }
+        let listener = bridge::bind_from_config(&self.config.bridge).await?;
+        let addr = listener.local_addr();
+        tracing::info!(%addr, "bridge listener ready");
+        bridge::serve_listener(listener, Arc::clone(self), shutdown).await;
+        Ok(())
     }
 
     /// Publishes a log line to API subscribers.

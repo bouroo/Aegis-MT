@@ -6,6 +6,7 @@
 pub mod arm;
 pub mod audit;
 pub mod backend_factory;
+pub mod bridge;
 pub mod config;
 pub mod control;
 pub mod orchestrator;
