@@ -305,6 +305,105 @@ async fn low_confidence_signals_never_reach_the_risk_engine() {
 }
 
 #[test]
+fn sample_strategies_load_and_emit_well_formed_signals() {
+    use domain::SignalKind;
+    use js_ea_runtime::host::HostEvent;
+
+    let samples = [
+        ("ema_cross", "strategies/samples/ema_cross.ts", "EURUSD"),
+        (
+            "rsi_reversion",
+            "strategies/samples/rsi_reversion.ts",
+            "EURUSD",
+        ),
+        (
+            "bollinger_breakout",
+            "strategies/samples/bollinger_breakout.ts",
+            "EURUSD",
+        ),
+        (
+            "momentum_breakout",
+            "strategies/samples/momentum_breakout.ts",
+            "GBPUSD",
+        ),
+    ];
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root");
+
+    for (name, relative, symbol) in samples {
+        let path = root.join(relative);
+        let script = js_ea_runtime::loader::load_script(&path)
+            .unwrap_or_else(|e| panic!("sample {relative} must transpile: {e}"));
+        let runtime = js_ea_runtime::runtime::EaRuntime::new(
+            name,
+            &script.javascript,
+            js_ea_runtime::runtime::RuntimeLimits::default(),
+        )
+        .unwrap_or_else(|e| panic!("sample {relative} must load: {e}"));
+        assert_eq!(
+            runtime.subscriptions(),
+            vec![symbol],
+            "sample {relative} must subscribe to {symbol}"
+        );
+
+        let mut emitted = 0;
+        let mut ts = 1_700_000_000_000_i64;
+        for price in synthetic_prices() {
+            let tick = Tick {
+                ts,
+                symbol: symbol.into(),
+                bid: price - 0.0001,
+                ask: price + 0.0001,
+                volume: 1.0,
+            };
+            ts += 1_000;
+            let events = runtime
+                .call_on_tick(&tick)
+                .unwrap_or_else(|e| panic!("sample {relative} failed on tick: {e}"));
+            for event in events {
+                if let HostEvent::Signal(signal) = event {
+                    assert_eq!(signal.symbol, symbol);
+                    assert!(signal.confidence.is_finite());
+                    assert!((0.0..=1.0).contains(&signal.confidence));
+                    assert!(matches!(
+                        signal.kind,
+                        SignalKind::EnterLong | SignalKind::EnterShort | SignalKind::Exit
+                    ));
+                    emitted += 1;
+                }
+            }
+        }
+        assert!(
+            emitted > 0,
+            "sample {relative} should emit at least one signal on a trend reversal"
+        );
+    }
+}
+
+/// Falling then rising then falling mid prices, enough to trigger each sample's
+/// indicator thresholds.
+fn synthetic_prices() -> Vec<f64> {
+    let mut prices = Vec::new();
+    let mut price = 1.1000_f64;
+    for _ in 0..30 {
+        price -= 0.0004;
+        prices.push(price);
+    }
+    for _ in 0..40 {
+        price += 0.0005;
+        prices.push(price);
+    }
+    for _ in 0..30 {
+        price -= 0.0004;
+        prices.push(price);
+    }
+    prices
+}
+
+#[test]
 fn the_sample_strategy_file_exists() {
     assert!(
         strategy_path().exists(),
