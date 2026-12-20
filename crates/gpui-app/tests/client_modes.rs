@@ -43,10 +43,12 @@ ea_weight = 0.6
 model_weight = 0.3
 llm_weight = 0.1
 "#,
-        db.display(),
+        db.display().to_string().replace('\\', "/"),
         workspace()
             .join("strategies/samples/ema_cross.ts")
             .display()
+            .to_string()
+            .replace('\\', "/")
     );
     std::fs::write(&config_path, toml).unwrap();
     config_path
