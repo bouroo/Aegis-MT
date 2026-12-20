@@ -95,7 +95,7 @@ async fn run_replay(db: &str) -> Vec<(String, String)> {
     assert!(counters.ticks > 0, "the pipeline must have counted ticks");
 
     // Let the audit writer drain.
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    daemon.audit.flush().expect("audit flush");
 
     let store = AuditStore::open(std::path::Path::new(db)).expect("audit store");
     let rows = store.query(None, Some(10_000), None).expect("query");
