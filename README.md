@@ -5,7 +5,7 @@ sandboxed JavaScript/TypeScript strategies, gates every order through a
 deterministic risk engine, and records every decision in an auditable SQLite
 trail.
 
-**Milestones 1 through 5 are complete. This is the first beta release (v0.1.0-beta.1).** The daemon is headless and fully testable,
+**Milestones 1 through 5 are complete. This is the current beta release (v0.1.0-beta.2).** The daemon is headless and fully testable,
 and cannot reach real money: the dispatch layer can only build a dry-run or
 replay backend, and there is no live backend type in the codebase. M2 adds the
 authenticated MT5 bridge (daemon listener + MQ5 dial-out client) and tick
