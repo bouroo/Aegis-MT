@@ -5,9 +5,11 @@ sandboxed JavaScript/TypeScript strategies, gates every order through a
 deterministic risk engine, and records every decision in an auditable SQLite
 trail.
 
-**Milestone 1 is complete.** The daemon is headless, fully testable, and
-cannot reach real money: the dispatch layer can only build a dry-run or replay
-backend, and there is no live backend type in the codebase.
+**Milestones 1 and 2 are complete.** The daemon is headless and fully testable,
+and cannot reach real money: the dispatch layer can only build a dry-run or
+replay backend, and there is no live backend type in the codebase. M2 adds the
+authenticated MT5 bridge (daemon listener + MQ5 dial-out client) and tick
+recording into the replay source.
 
 ## Layout
 
@@ -20,6 +22,7 @@ crates/
   control-api/     proto/ + ControlService + gRPC and REST/WS adapters
   botd/            orchestrator, config, audit store, arm state, binaries
   botctl/          the command-line client
+mq5/AegisBridge.mq5               the M2 MT5 bridge client (outbound dial)
 strategies/samples/ema_cross.ts   the sample strategy
 docs/ARCHITECTURE.md               the pipeline, stage by stage
 docs/BRIDGE_PROTOCOL.md            the M2 MT5 bridge contract
@@ -78,10 +81,16 @@ path = "data/aegis.db"
 
 [backend]
 seed = 42
+
+[bridge]
+enabled = false
+bind = "127.0.0.1:8090"
 ```
 
-Secrets are environment-only: `AEGIS_API_TOKEN` (API bearer token) and
-`AEGIS_ARM_TOKEN` (live-arming confirmation). Every setting also has an
+Secrets are environment-only: `AEGIS_API_TOKEN` (API bearer token),
+`AEGIS_ARM_TOKEN` (live-arming confirmation), and the bridge's
+`AEGIS_BRIDGE_SESSION_KEY` / `AEGIS_BRIDGE_FRAME_KEY` (32-byte HMAC keys,
+64 hex chars each). Every setting also has an
 environment override in the form `AEGIS__section__key`, for example
 `AEGIS__risk__max_order_lots=2.5`.
 
@@ -132,6 +141,31 @@ can override one. The M1 checks are:
 
 An order that fits but exceeds a ceiling is *reduced*, not vetoed.
 
+## MT5 bridge (M2)
+
+MQL5 supports outbound `SocketConnect` only, so `botd` listens and the MQ5 EA
+dials out. Enable the listener in `aegis.toml`:
+
+```toml
+[bridge]
+enabled = true
+bind = "127.0.0.1:8090"
+```
+
+Export the two keys, then attach `mq5/AegisBridge.mq5` to a demo chart with the
+same keys as inputs:
+
+```sh
+export AEGIS_BRIDGE_SESSION_KEY=$(openssl rand -hex 32)
+export AEGIS_BRIDGE_FRAME_KEY=$(openssl rand -hex 32)
+```
+
+The EA sends ticks (recorded into `ticks` for later replay) and candidate
+signals (gated by the arbiter and risk engine like any EA signal). The bridge
+provides authentication and integrity via HMAC-SHA256, not confidentiality;
+run it over WireGuard/stunnel, since `SocketConnect` is raw TCP without TLS.
+See `docs/BRIDGE_PROTOCOL.md` for the wire format and validation checklist.
+
 ## Live trading
 
 Live trading requires two independent things:
@@ -169,7 +203,7 @@ botctl audit --trace-id 01J...
 | Milestone | Status |
 | --- | --- |
 | M1 — core vertical slice | done |
-| M2 — MT5 bridge (MQ5 EA, HMAC auth, replay recording) | designed, not started |
+| M2 — MT5 bridge (MQ5 EA, HMAC auth, replay recording) | done |
 | M3 — ONNX decision models and the LLM router | designed, not started |
 | M4 — embedded React WebUI | designed, not started |
 | M5 — GPUI desktop client | designed, not started |

@@ -40,6 +40,8 @@ pub struct DaemonControlService {
     logs: broadcast::Sender<LogLine>,
     started: Instant,
     version: String,
+    bridge_enabled: bool,
+    bridge_bind: String,
 }
 
 impl DaemonControlService {
@@ -51,6 +53,8 @@ impl DaemonControlService {
         arm: Arc<ArmStateMachine>,
         loader: Arc<ScriptLoader>,
         arm_token: Option<String>,
+        bridge_enabled: bool,
+        bridge_bind: String,
     ) -> Arc<Self> {
         let (events, _) = broadcast::channel(1024);
         let (logs, _) = broadcast::channel(1024);
@@ -64,6 +68,8 @@ impl DaemonControlService {
             logs,
             started: Instant::now(),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            bridge_enabled,
+            bridge_bind,
         })
     }
 
@@ -85,6 +91,10 @@ impl DaemonControlService {
             "arm_state": match self.arm.state() {
                 ArmState::Armed => "armed",
                 ArmState::Disarmed => "disarmed",
+            },
+            "bridge": {
+                "enabled": self.bridge_enabled,
+                "bind": self.bridge_bind,
             },
             "risk": {
                 "min_confidence": risk.min_confidence,

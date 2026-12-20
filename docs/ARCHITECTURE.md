@@ -72,10 +72,13 @@ The `Backend` trait and its two implementations:
   `ManualClock` to each recorded timestamp, so every downstream timestamp is
   reproducible.
 
-The crate also holds the M2 wire format (frame codec, HMAC challenge-response
-and per-frame MAC) and the injectable `Clock` trait. **There is no live
-backend type.** `BackendKind` has exactly two variants, so adding one would
-not compile without also adding it to the dispatch factory.
+The crate also holds the M2 bridge transport (`bridge/`): message payloads,
+the frame codec, HMAC challenge-response, per-frame MACs, and the
+authenticated listener/handshake (client and server halves). It has the
+injectable `Clock` trait and a `Backend::publish_tick` hook so bridge ticks
+price orders. **There is still no live backend type.** `BackendKind` has
+exactly two variants, so adding one would not compile without also adding it
+to the dispatch factory.
 
 ### `js-ea-runtime`
 
@@ -133,7 +136,9 @@ The daemon. It owns:
   separate reader connections so writes never block reads),
 - the **orchestrator** (the pipeline above),
 - the **arm state machine**,
-- the **backend factory** (dry-run or replay, never live).
+- the **backend factory** (dry-run or replay, never live),
+- the **bridge runtime** (`bridge.rs`): listener, peer session, tick/signal
+  ingestion and replay recording.
 
 ## Definitions
 
@@ -194,10 +199,12 @@ diffing the audit output.
 
 ## Later milestones
 
-- **M2 — MT5 bridge.** The daemon hosts an authenticated listener and the MQ5
-  EA dials out (MQL5 has client sockets only). HMAC challenge-response plus a
-  per-frame MAC gives authenticity and integrity; confidentiality needs a
-  tunnel. See `docs/BRIDGE_PROTOCOL.md`.
+- **M2 — MT5 bridge (done).** The daemon hosts an authenticated listener and
+  the MQ5 EA (`mq5/AegisBridge.mq5`) dials out (MQL5 has client sockets only).
+  HMAC challenge-response plus a per-frame MAC gives authenticity and
+  integrity; confidentiality needs a tunnel. Bridge ticks are recorded into the
+  `ticks` replay source and bridge signals run through the arbiter and risk
+  engine. See `docs/BRIDGE_PROTOCOL.md`.
 - **M3 — Decision models and the LLM router.** ONNX regime classifier and setup
   scorer, plus an LLM router whose output is advisory only. The arbiter gains
   weighted scoring with full provenance; the risk engine stays absolute.

@@ -6,6 +6,7 @@
 
 pub mod auth;
 pub mod backend;
+pub mod bridge;
 pub mod clock;
 pub mod codec;
 pub mod dry_run;

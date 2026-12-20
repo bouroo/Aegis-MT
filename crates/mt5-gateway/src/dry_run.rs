@@ -230,4 +230,8 @@ impl Backend for DryRunBackend {
     async fn next_tick(&self) -> Result<Option<Tick>, BackendError> {
         Ok(None)
     }
+
+    fn publish_tick(&self, tick: &Tick) {
+        self.set_tick(tick.clone());
+    }
 }
