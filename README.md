@@ -1,0 +1,178 @@
+# Aegis-MT
+
+An automated trading system for MetaTrader 5: a Rust daemon (`botd`) that runs
+sandboxed JavaScript/TypeScript strategies, gates every order through a
+deterministic risk engine, and records every decision in an auditable SQLite
+trail.
+
+**Milestone 1 is complete.** The daemon is headless, fully testable, and
+cannot reach real money: the dispatch layer can only build a dry-run or replay
+backend, and there is no live backend type in the codebase.
+
+## Layout
+
+```
+crates/
+  domain/          shared types (Tick, Bar, Signal, OrderRequest, RiskDecision, ...)
+  risk-engine/     pure `evaluate(ctx, req, config) -> RiskDecision`
+  mt5-gateway/     Backend trait, DryRunBackend, ReplayBackend, frame codec, HMAC
+  js-ea-runtime/   QuickJS sandbox, swc TypeScript transpile, quotas, hot reload
+  control-api/     proto/ + ControlService + gRPC and REST/WS adapters
+  botd/            orchestrator, config, audit store, arm state, binaries
+  botctl/          the command-line client
+strategies/samples/ema_cross.ts   the sample strategy
+docs/ARCHITECTURE.md               the pipeline, stage by stage
+docs/BRIDGE_PROTOCOL.md            the M2 MT5 bridge contract
+```
+
+## Build and test
+
+Requires a stable Rust toolchain and `protoc` (for the gRPC service).
+
+```sh
+cargo build --workspace
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all --check
+```
+
+The end-to-end smoke test starts the daemon and drives it with the CLI:
+
+```sh
+./scripts/e2e_smoke.sh
+```
+
+## Running the daemon
+
+```sh
+export AEGIS_API_TOKEN=your-token
+cargo run -p botd -- --config aegis.toml
+```
+
+The daemon serves the same command set over three transports:
+
+- gRPC on `127.0.0.1:8081`
+- REST + WebSocket on `127.0.0.1:8080`
+
+```sh
+botctl --url http://127.0.0.1:8080 --token "$AEGIS_API_TOKEN" status
+botctl --url http://127.0.0.1:8080 --token "$AEGIS_API_TOKEN" status --json
+```
+
+### Configuration
+
+`aegis.toml` holds non-secret settings:
+
+```toml
+mode = "dry_run"
+
+[server]
+bind = "127.0.0.1:8080"
+grpc_bind = "127.0.0.1:8081"
+
+[strategy]
+path = "strategies/samples/ema_cross.ts"
+
+[audit]
+path = "data/aegis.db"
+
+[backend]
+seed = 42
+```
+
+Secrets are environment-only: `AEGIS_API_TOKEN` (API bearer token) and
+`AEGIS_ARM_TOKEN` (live-arming confirmation). Every setting also has an
+environment override in the form `AEGIS__section__key`, for example
+`AEGIS__risk__max_order_lots=2.5`.
+
+## Writing a strategy
+
+A strategy is a TypeScript file. The sandbox exposes exactly three host
+functions and nothing else — no filesystem, no network, no timers.
+
+```ts
+aegis.subscribe(["EURUSD"]);
+
+function onTick(tick: Tick): void {
+  aegis.emit({
+    kind: "enter_long",      // enter_long | enter_short | exit
+    symbol: tick.symbol,
+    confidence: 0.8,         // 0..1
+    sl: tick.bid - 0.001,    // optional
+    tp: tick.bid + 0.002,    // optional
+    rationale: "why",
+  });
+}
+```
+
+`console.log` is aliased onto `aegis.log`. A strategy that exceeds its CPU
+quota (250 ms per call) or its memory quota (16 MiB) is aborted and the call is
+dropped; the daemon keeps running.
+
+Strategies emit **signals**, never orders. The arbiter gates them on
+confidence and removes duplicates, the risk engine has the final say, and only
+the orchestrator creates an order request.
+
+## The risk engine
+
+The engine is a pure function — no I/O, no clock, no async — so it can be
+property-tested. Its vetoes are absolute: no client, configuration, or model
+can override one. The M1 checks are:
+
+| Check | Rule name |
+| --- | --- |
+| Kill-switch engaged | `kill_switch` |
+| Pipeline paused | `paused` |
+| Spread above the per-symbol limit | `spread` |
+| Order rate above the window limit | `order_rate` |
+| Daily loss at the cap | `daily_loss` |
+| Drawdown above the high-water mark | `max_drawdown` |
+| Invalid lot size | `invalid_lots` |
+| Per-symbol or account-wide lot limit | `max_symbol_lots`, `max_total_lots` |
+
+An order that fits but exceeds a ceiling is *reduced*, not vetoed.
+
+## Live trading
+
+Live trading requires two independent things:
+
+1. the configuration says `mode = "live"`, **and**
+2. an operator arms the daemon with `botctl arm-live --confirm <token>`, valid
+   for a bounded TTL.
+
+Either alone is not enough, a restart clears the arming, and every arm, disarm,
+pause, and flatten is audited. In M1 the arming state machine is fully
+implemented and audited, but the dispatch layer is hard-stubbed: there is no
+live backend to arm towards.
+
+## The audit trail
+
+Every stage writes to SQLite (`data/aegis.db` by default) under one `TraceId`:
+
+| Table | Contents |
+| --- | --- |
+| `arm_events` | arm, disarm, pause, resume, flatten |
+| `signals` | every signal that passed the arbiter |
+| `risk_decisions` | every risk verdict, including vetoes |
+| `orders` | every dispatched order |
+| `fills` | every execution |
+| `ticks` | the recorded tick series, the replay source |
+| `events` | per-stage pipeline events |
+
+```sh
+botctl audit --table signals --limit 10
+botctl audit --trace-id 01J...
+```
+
+## Milestones
+
+| Milestone | Status |
+| --- | --- |
+| M1 — core vertical slice | done |
+| M2 — MT5 bridge (MQ5 EA, HMAC auth, replay recording) | designed, not started |
+| M3 — ONNX decision models and the LLM router | designed, not started |
+| M4 — embedded React WebUI | designed, not started |
+| M5 — GPUI desktop client | designed, not started |
+
+See `docs/ARCHITECTURE.md` for the full design and `docs/BRIDGE_PROTOCOL.md`
+for the M2 bridge contract.

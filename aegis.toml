@@ -1,0 +1,45 @@
+# Aegis-MT daemon configuration.
+#
+# Non-secret settings only. Secrets come from the environment:
+#   AEGIS_API_TOKEN  — the bearer token for the control API
+#   AEGIS_ARM_TOKEN  — the token that confirms live arming
+#
+# Every setting below can also be overridden with AEGIS__section__key=value,
+# for example AEGIS__risk__max_order_lots=2.5.
+
+# Trading mode: "dry_run", "replay", or "live".
+# M1 has no live backend, so "live" still trades against the simulator.
+mode = "dry_run"
+
+[server]
+bind = "127.0.0.1:8080"
+grpc_bind = "127.0.0.1:8081"
+
+[strategy]
+path = "strategies/samples/ema_cross.ts"
+
+[backend]
+# Seed for the dry-run backend's deterministic RNG.
+seed = 42
+
+[audit]
+path = "data/aegis.db"
+
+[risk]
+# Minimum confidence a signal must carry to reach the risk engine.
+min_confidence = 0.5
+# Maximum lots for a single order.
+max_order_lots = 1.0
+# Maximum lots open on one symbol.
+max_symbol_lots = 5.0
+# Maximum lots open across the account.
+max_total_lots = 10.0
+# Maximum drawdown from the equity high-water mark, as a fraction.
+max_drawdown_pct = 0.2
+# Maximum daily loss, in account currency.
+max_daily_loss = 5000.0
+# Maximum orders dispatched per risk window.
+max_orders_per_window = 20
+
+# How long an arming stays valid, in milliseconds.
+arm_ttl_ms = 300000

@@ -1,0 +1,55 @@
+[package]
+name = "js-ea-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The workspace lint table cannot be inherited and overridden at the same time,
+# so this crate restates it with `unsafe_code = "allow"`. `unsafe` is confined to
+# the rquickjs interop modules of this crate only; every other crate inherits
+# `unsafe_code = "forbid"` from the workspace.
+[lints.rust]
+unsafe_code = "allow"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+cast_lossless = "allow"
+similar_names = "allow"
+too_many_lines = "allow"
+struct_excessive_bools = "allow"
+fn_params_excessive_bools = "allow"
+unnecessary_wraps = "allow"
+items_after_statements = "allow"
+
+[dependencies]
+domain = { workspace = true }
+rquickjs = { version = "0.15.0", default-features = false, features = [
+    "std",
+    "classes",
+    "macro",
+    # Makes `Context` and `Runtime` `Send`/`Sync`, so an EA runtime can live
+    # behind an `Arc` and be driven from a worker task.
+    "parallel",
+] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+swc_core = { version = "88.0.0", default-features = false, features = [
+    "common",
+    "ecma_ast",
+    "ecma_codegen",
+    "ecma_parser",
+    "ecma_transforms_typescript",
+    "ecma_visit",
+] }
+tracing = { workspace = true }
