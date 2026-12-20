@@ -886,6 +886,100 @@ async fn grpc_audit_len(client: &mut pb::control_client::ControlClient<Channel>)
 }
 
 #[tokio::test]
+async fn the_webui_is_served_publicly_and_its_api_stays_guarded() {
+    let harness = Harness::start().await;
+    let client = reqwest::Client::new();
+
+    // The shell is public so a browser can load it before entering a token.
+    let response = client
+        .get(format!("http://{}/ui/", harness.rest_addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let html = response.text().await.unwrap();
+    assert!(html.contains("<div id=\"root\">"), "shell HTML: {html}");
+    assert!(html.contains("/ui/assets/"), "asset base path: {html}");
+
+    // Client-side routes fall back to the shell.
+    let response = client
+        .get(format!("http://{}/ui/audit", harness.rest_addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    assert!(response.text().await.unwrap().contains("<div id=\"root\">"));
+
+    // An embedded asset is served with a JavaScript content type.
+    let html = client
+        .get(format!("http://{}/ui/", harness.rest_addr))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let asset = html
+        .split("/ui/assets/")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("script asset name");
+    let response = client
+        .get(format!("http://{}/ui/assets/{asset}", harness.rest_addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        content_type.starts_with("text/javascript"),
+        "content type: {content_type}"
+    );
+
+    // The API the UI calls is still guarded.
+    let response = client
+        .get(format!("http://{}/api/v1/status", harness.rest_addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 401);
+}
+
+#[tokio::test]
+async fn stream_endpoints_accept_a_query_token_but_rest_does_not() {
+    let harness = Harness::start().await;
+    let client = reqwest::Client::new();
+
+    // REST rejects the token via query string.
+    let response = client
+        .get(format!(
+            "http://{}/api/v1/status?token={TOKEN}",
+            harness.rest_addr
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 401);
+
+    // The WebSocket stream accepts it (upgrade is attempted, so a 101 or a
+    // WebSocket handshake error means auth passed; 401 means it did not).
+    let request = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+        format!("ws://{}/api/v1/events?token={TOKEN}", harness.rest_addr),
+    )
+    .unwrap();
+    let result = tokio_tungstenite::connect_async(request).await;
+    assert!(
+        result.is_ok(),
+        "query token must authorize the stream: {result:?}"
+    );
+}
+
+#[tokio::test]
 async fn the_rest_api_rejects_a_missing_token() {
     let harness = Harness::start().await;
     let client = reqwest::Client::new();

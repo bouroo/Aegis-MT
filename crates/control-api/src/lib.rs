@@ -11,6 +11,7 @@ pub mod grpc;
 pub mod model;
 pub mod rest;
 pub mod service;
+pub mod webui;
 
 pub mod pb {
     //! Generated gRPC types.
@@ -29,3 +30,4 @@ pub use model::{
 };
 pub use rest::{RestRouter, serve_rest};
 pub use service::{ControlError, ControlService, SharedControl};
+pub use webui::serve_asset;

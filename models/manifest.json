@@ -1,0 +1,30 @@
+{
+  "version": "1.0.0",
+  "features": [
+    "ret_5",
+    "ret_20",
+    "ema_spread",
+    "volatility",
+    "spread",
+    "volume_ratio",
+    "tick_momentum",
+    "range_position"
+  ],
+  "regimes": [
+    "trending_up",
+    "trending_down",
+    "ranging"
+  ],
+  "models": {
+    "regime": {
+      "file": "regime_v1.onnx",
+      "sha256": "a5f742c997fb204c4e0520abd2e8d529c639b405f136440dc6a8216f3fb44900",
+      "bytes": 354
+    },
+    "setup": {
+      "file": "setup_v1.onnx",
+      "sha256": "2f80db9edea74998a9fa3dc01f72bc80e914914198c33eada430c7a9036e4f7a",
+      "bytes": 266
+    }
+  }
+}

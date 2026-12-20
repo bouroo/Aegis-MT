@@ -205,10 +205,23 @@ diffing the audit output.
   integrity; confidentiality needs a tunnel. Bridge ticks are recorded into the
   `ticks` replay source and bridge signals run through the arbiter and risk
   engine. See `docs/BRIDGE_PROTOCOL.md`.
-- **M3 — Decision models and the LLM router.** ONNX regime classifier and setup
-  scorer, plus an LLM router whose output is advisory only. The arbiter gains
-  weighted scoring with full provenance; the risk engine stays absolute.
-- **M4 — WebUI.** React + Vite + TypeScript, embedded into `botd` with
-  `rust-embed` and served under `/ui` behind the same bearer token.
-- **M5 — GPUI client.** A standalone desktop client, either in-process or
-  connecting over the control API.
+- **M3 — Decision models and the LLM router (done).** `decision-models` runs a
+  shared eight-feature pipeline and two versioned ONNX models (softmax regime
+  classifier, sigmoid setup scorer) via ONNX Runtime. `llm-router` calls an
+  Ollama or OpenAI-compatible endpoint with a latency budget, lifetime call
+  budget, JSON-schema output validation, and a circuit breaker; the prompt is
+  grounded in recent trade memory from the audit store. The arbiter scores each
+  signal with configured weights (EA confidence + model + advisory, renormalized
+  over present inputs) and records full provenance on the signal row, a
+  `decision_model` event, and an `advisories` row. The LLM stays advisory only
+  and the risk engine stays absolute.
+- **M4 — WebUI (done).** React + Vite + TypeScript in `webui/`, built into
+  `webui/dist` and embedded into `control-api` with `rust-embed`. Served under
+  `/ui` (shell public; data API behind the same bearer token). Pages cover the
+  dashboard/controls, configuration and risk limits, backtest, audit trail,
+  and log/event streams; the price chart uses `lightweight-charts`.
+- **M5 — GPUI client (done).** `crates/gpui-app` builds `aegis-desktop` with
+  one `AegisClient` trait and two modes: an in-process daemon and a remote
+  `--connect` REST client. The window renders status, positions, a tick chart,
+  decision traces joined by trace id, and kill-switch controls (pause, resume,
+  flatten, arm/disarm, risk configuration).
