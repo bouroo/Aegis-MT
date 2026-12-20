@@ -250,6 +250,8 @@ impl AuditStore {
         limit: Option<u64>,
         trace_id: Option<&str>,
     ) -> Result<Vec<AuditRow>, AuditError> {
+        // Readers see every row queued before this query.
+        self.flush()?;
         let conn = Connection::open(&self.path)?;
         let mut rows = Vec::new();
         let tables = match table {
@@ -323,6 +325,7 @@ impl AuditStore {
         symbol: &str,
         limit: usize,
     ) -> Result<Vec<(i64, String, String)>, AuditError> {
+        self.flush()?;
         let conn = Connection::open(&self.path)?;
         let mut entries: Vec<(i64, String, String)> = Vec::new();
         let sources: [(&str, &str); 4] = [
@@ -372,6 +375,7 @@ impl AuditStore {
     /// # Errors
     /// Returns [`AuditError`] when the query fails.
     pub fn read_ticks(&self, symbol: Option<&str>) -> Result<Vec<domain::Tick>, AuditError> {
+        self.flush()?;
         let conn = Connection::open(&self.path)?;
         let mut stmt = match symbol {
             Some(_) => conn.prepare(
