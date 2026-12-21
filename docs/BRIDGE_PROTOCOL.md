@@ -176,8 +176,10 @@ The daemon handles, from an authenticated peer:
 
 In live mode, after the arbiter and risk engine approve an order **and** the
 operator has armed the daemon, the daemon sends an `OrderRequest` to the EA and
-waits up to 15 seconds for the matching `OrderResult`. If no authenticated peer
-is attached, or the bridge link drops while an order is pending, the order is
+waits up to 15 seconds for the matching `OrderResult`. Approved opening orders
+and risk-reducing close orders (`Exit`/flatten) use the same frame; a close uses
+the opposing side and the tracked position volume. If no authenticated peer is
+attached, or the bridge link drops while an order is pending, the order is
 unavailable and no fill is recorded. The EA executes only the instruction it
 receives; it never creates an order from a `Signal`.
 

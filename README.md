@@ -200,7 +200,12 @@ Either gate alone is not enough, a restart clears the arming, and every arm,
 disarm, pause, and flatten is audited. While disarmed, live signals are vetoed
 with `live_not_armed` and no order leaves the daemon. Once armed, the arbiter
 and risk engine still run; only their approved `OrderRequest` frames are sent to
-the EA. A live configuration with no bridge peer fails closed rather than
+the EA. An EA `exit` signal closes the tracked position with an opposing market
+order, and `flatten` sends one opposing market order per tracked position. Close
+orders use `evaluate_close`, so they remain permitted while the pipeline is
+paused, while kill-switch vetoes and the live-arm gate still apply. If a close
+cannot be dispatched, the position stays visible and `flatten` does not report
+it as closed. A live configuration with no bridge peer fails closed rather than
 falling back to the simulator.
 
 ## The audit trail
