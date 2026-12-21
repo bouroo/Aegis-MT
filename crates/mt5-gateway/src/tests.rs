@@ -251,19 +251,9 @@ async fn manual_clock_advances() {
     assert_eq!(clock.now_ms(), 150);
 }
 
-/// M1 invariant: no live backend exists. The dispatch factory in `botd` may
-/// only ever hand out `DryRunBackend` or `ReplayBackend`.
 #[test]
-fn m1_has_no_live_backend_kind() {
-    // The enum has exactly two variants; a live variant would not compile.
-    let kinds = [BackendKind::DryRun, BackendKind::Replay];
-    assert_eq!(kinds.len(), 2);
-    for k in kinds {
-        let name = k.as_str();
-        assert!(
-            name == "dry_run" || name == "replay",
-            "unexpected backend kind {name}"
-        );
-        assert!(!name.contains("live"), "M1 must not expose a live backend");
-    }
+fn backend_kinds_name_their_venues() {
+    let kinds = [BackendKind::DryRun, BackendKind::Replay, BackendKind::Live];
+    let names: Vec<&str> = kinds.into_iter().map(BackendKind::as_str).collect();
+    assert_eq!(names, ["dry_run", "replay", "live"]);
 }

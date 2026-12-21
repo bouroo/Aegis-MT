@@ -11,7 +11,8 @@ use botd::audit::AuditStore;
 use botd::config::{AegisConfig, AuditConfig, BridgeConfig, Mode, StrategyConfig};
 use botd::service::Daemon;
 use mt5_gateway::bridge::{
-    BridgeKeys, BridgeListener, BridgeMessage, BridgeSignal, BridgeSignalKind, BridgeTick, dial,
+    BridgeKeys, BridgeListener, BridgeMessage, BridgeOrderResult, BridgeOrderStatus, BridgeSide,
+    BridgeSignal, BridgeSignalKind, BridgeTick, dial,
 };
 
 const SESSION_KEY: [u8; 32] = [0x11; 32];
@@ -50,6 +51,13 @@ fn daemon_config(db: &Path) -> AegisConfig {
             bind: "127.0.0.1:0".into(),
         },
         ..AegisConfig::default()
+    }
+}
+
+fn live_daemon_config(db: &Path) -> AegisConfig {
+    AegisConfig {
+        mode: Mode::Live,
+        ..daemon_config(db)
     }
 }
 
@@ -203,6 +211,168 @@ async fn bridge_signal_flows_through_arbiter_and_risk() {
     let signals = audit.query(Some("signals"), Some(10), None).unwrap();
     assert_eq!(signals.len(), 1);
     assert!(signals[0].json.contains("mq5-test"));
+
+    drop(client);
+    server_task.abort();
+    let _ = std::fs::remove_file(&db);
+}
+
+#[tokio::test]
+async fn live_bridge_order_round_trips_through_the_ea() {
+    let db = temp_db("live-order");
+    let daemon = Arc::new(Daemon::new(live_daemon_config(&db)).unwrap());
+
+    let listener = bind_listener().await;
+    let addr = listener.local_addr();
+    let server_daemon = Arc::clone(&daemon);
+    let server_task = tokio::spawn(async move {
+        botd::bridge::serve_listener(listener, server_daemon, std::future::pending::<()>()).await;
+    });
+
+    let mut client = dial(addr, keys(), "mq5-live", "2.00").await.unwrap();
+    let tick = BridgeTick {
+        ts: 1_700_000_004_000,
+        symbol: "EURUSD".into(),
+        bid: 1.0999,
+        ask: 1.1001,
+        volume: 1.0,
+    };
+    client
+        .send(&BridgeMessage::Tick(tick.clone()))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while daemon.orchestrator.counters().snapshot().ticks < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "tick was not ingested"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let outcome = daemon.arm.arm("test-token", "test-token");
+    assert_eq!(outcome.state, botd::arm::ArmState::Armed);
+    assert!(daemon.orchestrator.live_dispatch_armed());
+
+    client.send(&BridgeMessage::Signal(signal())).await.unwrap();
+    let order = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match client.recv().await.expect("bridge recv") {
+                BridgeMessage::OrderRequest(order) => break order,
+                BridgeMessage::Heartbeat => {}
+                other => panic!("unexpected bridge message: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("daemon did not send an OrderRequest");
+    assert_eq!(order.symbol, "EURUSD");
+    assert_eq!(order.side, BridgeSide::Buy);
+    assert!((order.volume - 1.0).abs() < f64::EPSILON);
+    assert_eq!(order.order_type, mt5_gateway::BridgeOrderType::Market);
+
+    client
+        .send(&BridgeMessage::OrderResult(BridgeOrderResult::new(
+            order.order_id,
+            BridgeOrderStatus::Filled,
+            1.1002,
+            1.0,
+            None,
+            1_700_000_002_500,
+        )))
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while daemon.orchestrator.counters().snapshot().fills < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "live order result was not applied"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let counters = daemon.orchestrator.counters().snapshot();
+    assert_eq!(counters.orders, 1);
+    assert_eq!(counters.fills, 1);
+    assert_eq!(daemon.orchestrator.positions().len(), 1);
+
+    daemon.audit.flush().unwrap();
+    let audit = AuditStore::open(&db).unwrap();
+    assert!(
+        !audit
+            .query(Some("orders"), Some(10), None)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !audit
+            .query(Some("fills"), Some(10), None)
+            .unwrap()
+            .is_empty()
+    );
+
+    drop(client);
+    server_task.abort();
+    let _ = std::fs::remove_file(&db);
+}
+
+#[tokio::test]
+async fn live_bridge_refuses_orders_while_disarmed() {
+    let db = temp_db("live-disarmed");
+    let daemon = Arc::new(Daemon::new(live_daemon_config(&db)).unwrap());
+
+    let listener = bind_listener().await;
+    let addr = listener.local_addr();
+    let server_daemon = Arc::clone(&daemon);
+    let server_task = tokio::spawn(async move {
+        botd::bridge::serve_listener(listener, server_daemon, std::future::pending::<()>()).await;
+    });
+
+    let mut client = dial(addr, keys(), "mq5-live", "2.00").await.unwrap();
+    client
+        .send(&BridgeMessage::Tick(BridgeTick {
+            ts: 1_700_000_005_000,
+            symbol: "EURUSD".into(),
+            bid: 1.0999,
+            ask: 1.1001,
+            volume: 1.0,
+        }))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while daemon.orchestrator.counters().snapshot().ticks < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "tick was not ingested"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    client.send(&BridgeMessage::Signal(signal())).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while daemon.orchestrator.counters().snapshot().vetoes < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "disarmed live signal was not vetoed"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(daemon.orchestrator.counters().snapshot().orders, 0);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), client.recv())
+            .await
+            .is_err(),
+        "a disarmed live bridge must not send an OrderRequest"
+    );
+
+    daemon.audit.flush().unwrap();
+    let audit = AuditStore::open(&db).unwrap();
+    let risk = audit.query(Some("risk_decisions"), Some(10), None).unwrap();
+    assert!(
+        risk.iter()
+            .any(|row| row.json.contains("\"live_not_armed\"")),
+        "the live-not-armed veto must be audited: {risk:?}"
+    );
 
     drop(client);
     server_task.abort();

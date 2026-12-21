@@ -16,14 +16,16 @@
 //! | 8 | `OrderUpdate` | botd → EA |
 //! | 9 | `Account` | botd → EA |
 //! | 10 | `Signal` | EA → botd |
-//! | 11 | `Heartbeat` | EA → botd |
+//! | 11 | `Heartbeat` | botd → EA |
 //! | 12 | `Error` | both |
+//! | 13 | `OrderRequest` | botd → EA (live execution) |
+//! | 14 | `OrderResult` | EA → botd (live execution) |
 
-use domain::{OrderSide, Signal, SignalKind, Tick};
+use domain::{OrderSide, OrderType, Signal, SignalKind, Tick};
 use serde::{Deserialize, Serialize};
 
 /// Protocol version carried in [`Hello`].
-pub const BRIDGE_PROTOCOL_VERSION: u16 = 1;
+pub const BRIDGE_PROTOCOL_VERSION: u16 = 2;
 
 /// Server capability: it sends market ticks.
 pub const CAP_TICKS: u32 = 1 << 0;
@@ -37,11 +39,12 @@ pub const CAP_ACCOUNT: u32 = 1 << 3;
 pub const CAP_SIGNALS: u32 = 1 << 4;
 /// Server capability: it accepts heartbeats.
 pub const CAP_HEARTBEAT: u32 = 1 << 5;
+/// Server capability: it can dispatch live MT5 orders.
+pub const CAP_LIVE_ORDERS: u32 = 1 << 6;
 
-/// Capabilities the reference daemon advertises: it accepts ticks, candidate
-/// signals, and heartbeats, and answers heartbeats. Bars, order updates and
-/// account snapshots are defined on the wire but wait for live execution.
-pub const DEFAULT_CAPABILITIES: u32 = CAP_TICKS | CAP_SIGNALS | CAP_HEARTBEAT;
+/// Capabilities the reference daemon advertises: ticks, candidate signals,
+/// heartbeats, and live order execution.
+pub const DEFAULT_CAPABILITIES: u32 = CAP_TICKS | CAP_SIGNALS | CAP_HEARTBEAT | CAP_LIVE_ORDERS;
 
 /// One bridge protocol message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -59,6 +62,8 @@ pub enum BridgeMessage {
     Signal(BridgeSignal),
     Heartbeat,
     Error(BridgeErrorPayload),
+    OrderRequest(BridgeOrderRequest),
+    OrderResult(BridgeOrderResult),
 }
 
 /// First message from the daemon.
@@ -191,6 +196,118 @@ pub struct BridgeOrderUpdate {
     pub volume: f64,
     pub price: f64,
     pub state: String,
+}
+
+/// Order execution style on the bridge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BridgeOrderType {
+    Market,
+    Limit,
+    Stop,
+}
+
+impl From<OrderType> for BridgeOrderType {
+    fn from(order_type: OrderType) -> Self {
+        match order_type {
+            OrderType::Market => Self::Market,
+            OrderType::Limit => Self::Limit,
+            OrderType::Stop => Self::Stop,
+        }
+    }
+}
+
+impl From<BridgeOrderType> for OrderType {
+    fn from(order_type: BridgeOrderType) -> Self {
+        match order_type {
+            BridgeOrderType::Market => Self::Market,
+            BridgeOrderType::Limit => Self::Limit,
+            BridgeOrderType::Stop => Self::Stop,
+        }
+    }
+}
+
+/// A fully specified order sent from botd to the MT5 EA for execution.
+///
+/// This is a daemon instruction, not an EA signal: it is emitted only after the
+/// arbiter and risk engine have approved the order, and only while the live
+/// execution gate is armed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BridgeOrderRequest {
+    pub order_id: String,
+    pub symbol: String,
+    pub side: BridgeSide,
+    pub volume: f64,
+    pub order_type: BridgeOrderType,
+    #[serde(default)]
+    pub price: Option<f64>,
+    #[serde(default)]
+    pub sl: Option<f64>,
+    #[serde(default)]
+    pub tp: Option<f64>,
+    #[serde(default)]
+    pub strategy: Option<String>,
+    #[serde(default)]
+    pub rationale: Option<String>,
+}
+
+impl BridgeOrderRequest {
+    /// Builds the wire request for a domain order.
+    #[must_use]
+    pub fn from_domain(order_id: String, req: &domain::OrderRequest) -> Self {
+        Self {
+            order_id,
+            symbol: req.symbol.clone(),
+            side: req.side.into(),
+            volume: req.lots,
+            order_type: req.order_type.into(),
+            price: req.price,
+            sl: req.sl,
+            tp: req.tp,
+            strategy: req.strategy.clone(),
+            rationale: req.rationale.clone(),
+        }
+    }
+}
+
+/// Terminal outcome of an `OrderRequest` sent to the MT5 EA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BridgeOrderStatus {
+    Filled,
+    Rejected,
+}
+
+/// Result returned by the MT5 EA after attempting an `OrderRequest`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BridgeOrderResult {
+    pub order_id: String,
+    pub status: BridgeOrderStatus,
+    pub fill_price: f64,
+    pub filled_volume: f64,
+    #[serde(default)]
+    pub error: Option<String>,
+    pub ts: i64,
+}
+
+impl BridgeOrderResult {
+    /// Builds a terminal result for order correlation.
+    #[must_use]
+    pub fn new(
+        order_id: String,
+        status: BridgeOrderStatus,
+        fill_price: f64,
+        filled_volume: f64,
+        error: Option<String>,
+        ts: i64,
+    ) -> Self {
+        Self {
+            order_id,
+            status,
+            fill_price,
+            filled_volume,
+            error,
+            ts,
+        }
+    }
 }
 
 /// Account snapshot.

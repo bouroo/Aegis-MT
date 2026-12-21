@@ -17,7 +17,7 @@ use domain::{
     Fill, OrderRequest, OrderSide, OrderStatus, Position, RiskDecision, Signal, SignalKind, Tick,
     TraceId,
 };
-use mt5_gateway::backend::Backend;
+use mt5_gateway::backend::{Backend, BackendKind};
 use risk_engine::{Quote, RiskConfig, RiskContext};
 use serde::Serialize;
 
@@ -94,6 +94,8 @@ pub struct Orchestrator {
     tick_history: Mutex<HashMap<String, Vec<Tick>>>,
     /// Decision-model and LLM scoring, with provenance.
     scoring: Option<Arc<ScoringEngine>>,
+    /// Live-arming gate; live dispatch is refused unless this is armed.
+    live_arm: Option<Arc<crate::arm::ArmStateMachine>>,
 }
 
 /// How many ticks per symbol the decision-model feature pipeline keeps.
@@ -117,7 +119,24 @@ impl Orchestrator {
             latest_ticks: Mutex::new(HashMap::new()),
             tick_history: Mutex::new(HashMap::new()),
             scoring: None,
+            live_arm: None,
         }
+    }
+
+    /// Attaches the live-arming gate. Required for live dispatch; without it a
+    /// live backend fails closed.
+    #[must_use]
+    pub fn with_live_arm(mut self, arm: Arc<crate::arm::ArmStateMachine>) -> Self {
+        self.live_arm = Some(arm);
+        self
+    }
+
+    /// Whether a live dispatch is currently permitted.
+    #[must_use]
+    pub fn live_dispatch_armed(&self) -> bool {
+        self.live_arm
+            .as_ref()
+            .is_some_and(|arm| arm.may_dispatch_live())
     }
 
     /// Attaches the decision-model/LLM scoring engine.
@@ -319,7 +338,17 @@ impl Orchestrator {
             let Some(request) = Self::to_order_request(&signal, trace_id) else {
                 continue;
             };
-            let decision = self.evaluate_risk(&request, tick);
+            let decision = if self.backend.kind() == BackendKind::Live
+                && !self.live_dispatch_armed()
+            {
+                RiskDecision::Veto {
+                    rule: "live_not_armed".into(),
+                    detail: "live trading is not armed; arm with the operator confirmation token"
+                        .into(),
+                }
+            } else {
+                self.evaluate_risk(&request, tick)
+            };
             self.audit_risk(trace_id, &decision, &request, tick.ts);
             match decision {
                 RiskDecision::Veto { .. } => {
@@ -439,6 +468,9 @@ impl Orchestrator {
 
     /// Submits an approved request to the backend.
     pub async fn dispatch(&self, request: OrderRequest, trace_id: TraceId) -> Result<Fill, String> {
+        if self.backend.kind() == BackendKind::Live && !self.live_dispatch_armed() {
+            return Err("live trading is not armed".to_string());
+        }
         let report = self
             .backend
             .submit_order(request.clone())

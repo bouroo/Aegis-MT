@@ -5,9 +5,9 @@
 //! for a bounded TTL. Either one alone is not enough, and a restart clears the
 //! arming — the daemon must be armed again.
 //!
-//! M1 has no live backend, so an armed daemon still dispatches to dry-run or
-//! replay. The arming state is fully implemented and audited; only the
-//! dispatch target is stubbed.
+//! In live mode the armed state gates dispatch to the MT5 bridge; a disarmed
+//! daemon can never send an order to `MetaTrader`. Dry-run and replay modes can
+//! still be armed only as a mode check, but they never use the live venue.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -137,10 +137,11 @@ impl ArmStateMachine {
 
     /// Whether the daemon may dispatch to a live venue.
     ///
-    /// Always `false` in M1: no live backend exists.
+    /// True only when the configuration is `mode = "live"` and the arming TTL
+    /// has not expired. This is checked before every live dispatch.
     #[must_use]
     pub fn may_dispatch_live(&self) -> bool {
-        false
+        self.mode == Mode::Live && self.state() == ArmState::Armed
     }
 }
 
@@ -204,9 +205,25 @@ mod tests {
     }
 
     #[test]
-    fn m1_never_dispatches_live() {
-        let machine = ArmStateMachine::new(Mode::Live, Duration::from_secs(60));
+    fn live_dispatch_requires_live_mode_and_armed_state() {
+        let live = ArmStateMachine::new(Mode::Live, Duration::from_secs(60));
+        assert!(!live.may_dispatch_live());
+        live.arm("token", "token");
+        assert!(live.may_dispatch_live());
+        live.disarm();
+        assert!(!live.may_dispatch_live());
+
+        let dry = ArmStateMachine::new(Mode::DryRun, Duration::from_secs(60));
+        dry.arm("token", "token");
+        assert!(!dry.may_dispatch_live());
+    }
+
+    #[test]
+    fn live_dispatch_stops_after_ttl_expiry() {
+        let machine = ArmStateMachine::new(Mode::Live, Duration::from_millis(30));
         machine.arm("token", "token");
+        assert!(machine.may_dispatch_live());
+        std::thread::sleep(Duration::from_millis(60));
         assert!(!machine.may_dispatch_live());
     }
 }

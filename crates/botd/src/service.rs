@@ -80,6 +80,8 @@ pub struct Daemon {
     pub control: Arc<DaemonControlService>,
     pub loader: Arc<ScriptLoader>,
     pub backend: Arc<dyn Backend>,
+    /// Live executor shared with the authenticated bridge peer.
+    pub bridge_live: Arc<crate::bridge::BridgeLiveExecutor>,
     events: broadcast::Sender<StreamEvent>,
 }
 
@@ -100,11 +102,23 @@ impl Daemon {
             Vec::new()
         };
 
-        let backend = crate::backend_factory::build_backend(
+        let arm = Arc::new(ArmStateMachine::new(
+            config.mode,
+            std::time::Duration::from_millis(config.arm_ttl_ms.unsigned_abs()),
+        ));
+
+        let bridge_live = Arc::new(crate::bridge::BridgeLiveExecutor::new());
+        let live_executor = if config.mode == crate::config::Mode::Live {
+            Some(Arc::clone(&bridge_live) as Arc<dyn mt5_gateway::LiveExecutor>)
+        } else {
+            None
+        };
+        let backend = crate::backend_factory::build_backend_with_live(
             config.mode,
             config.backend.seed,
             replay_ticks,
             Box::new(mt5_gateway::clock::SystemClock),
+            live_executor,
         );
 
         let scoring = build_scoring(&config, Arc::clone(&audit))?;
@@ -114,13 +128,9 @@ impl Daemon {
                 Arc::clone(&audit),
                 config.risk_limits(),
             )
-            .with_scoring(scoring),
+            .with_scoring(scoring)
+            .with_live_arm(Arc::clone(&arm)),
         );
-
-        let arm = Arc::new(ArmStateMachine::new(
-            config.mode,
-            std::time::Duration::from_millis(config.arm_ttl_ms.unsigned_abs()),
-        ));
 
         let (events, _) = broadcast::channel(1024);
         let loader = Arc::new(ScriptLoader::new(RuntimeLimits::default()));
@@ -148,6 +158,7 @@ impl Daemon {
             control,
             loader,
             backend,
+            bridge_live,
             events,
         })
     }

@@ -1,7 +1,8 @@
 //+------------------------------------------------------------------+
 //|                                                  AegisBridge.mq5 |
 //|  MT5 bridge client (M2): dials out to botd, authenticates with    |
-//|  HMAC-SHA256, streams ticks, and emits candidate signals.        |
+//|  HMAC-SHA256, streams ticks, emits candidate signals, and executes |
+//|  approved live OrderRequest frames with OrderSend.                |
 //|                                                                  |
 //|  Wire contract: docs/BRIDGE_PROTOCOL.md                          |
 //|                                                                  |
@@ -12,7 +13,7 @@
 //+------------------------------------------------------------------+
 #property copyright "Aegis-MT"
 #property link      "https://example.invalid/aegis-mt"
-#property version   "1.00"
+#property version   "2.00"
 #property description "Aegis-MT MT5 bridge client (M2)"
 
 // ---- Inputs -------------------------------------------------------------
@@ -21,9 +22,10 @@ input uint   InpPort            = 8090;                 // botd bridge port
 input string InpSessionKeyHex   = "";                   // 64 hex chars: session key
 input string InpFrameKeyHex     = "";                   // 64 hex chars: frame key
 input string InpClientId        = "AegisBridgeEA";      // client id for HelloAck
-input string InpEaVersion       = "1.00";               // EA version for HelloAck
+input string InpEaVersion       = "2.00";               // EA version for HelloAck
 input string InpSymbol           = "EURUSD";            // symbol to stream
 input bool   InpEmitSignals     = true;                 // run the sample EMA crossover
+input bool   InpAllowLiveOrders = true;                 // execute OrderRequest frames from botd
 input int    InpFastPeriod      = 5;                    // fast EMA period
 input int    InpSlowPeriod      = 20;                   // slow EMA period
 input double InpConfidence      = 0.8;                  // signal confidence
@@ -31,7 +33,7 @@ input int    InpHeartbeatMs     = 5000;                 // heartbeat interval
 input bool   InpVerbose         = true;                 // log protocol activity
 
 // ---- Protocol constants -------------------------------------------------
-#define BRIDGE_PROTOCOL_VERSION 1
+#define BRIDGE_PROTOCOL_VERSION 2
 #define BRIDGE_MAX_FRAME_BYTES  1048576
 #define MAC_BYTES               32
 #define CONNECT_TIMEOUT_MS      3000
@@ -52,6 +54,8 @@ input bool   InpVerbose         = true;                 // log protocol activity
 #define MSG_ACCOUNT             9
 #define MSG_SIGNAL              10
 #define MSG_HEARTBEAT           11
+#define MSG_ORDER_REQUEST       13
+#define MSG_ORDER_RESULT        14
 #define MSG_ERROR               12
 
 #define SIGNAL_ENTER_LONG       0
@@ -585,6 +589,30 @@ void encode_heartbeat(uchar &payload[])
    buf_append_uvarint(payload, MSG_HEARTBEAT);
   }
 
+void encode_order_result(uchar &payload[], const string order_id, const int status,
+                         const double fill_price, const double filled_volume,
+                         const bool has_error, const string error, const long ts)
+  {
+   ArrayResize(payload, 0);
+   buf_append_uvarint(payload, MSG_ORDER_RESULT);
+   buf_append_string(payload, order_id);
+   buf_append_uvarint(payload, (ulong)status);
+   buf_append_f64(payload, fill_price);
+   buf_append_f64(payload, filled_volume);
+   buf_append_opt_string(payload, has_error, error);
+   buf_append_i64(payload, ts);
+  }
+
+bool send_order_result(const string order_id, const int status, const double fill_price,
+                       const double filled_volume, const bool has_error, const string error,
+                       const long ts)
+  {
+   uchar payload[];
+   encode_order_result(payload, order_id, status, fill_price, filled_volume,
+                       has_error, error, ts);
+   return send_auth_payload(g_socket, payload);
+  }
+
 // ---- Handshake ----------------------------------------------------------
 bool hex_nibble(const ushort c, uchar &out)
   {
@@ -782,6 +810,114 @@ bool attempt_connect()
   }
 
 // ---- Inbound message pump ----------------------------------------------
+// Executes one OrderRequest from botd. The daemon has already applied the
+// arbiter, risk engine, and live-arm gate; this EA only performs the broker
+// order and reports the terminal result. Returns false when the socket write
+// of the result fails.
+bool handle_order_request(const uchar &payload[], int &pos)
+  {
+   string order_id;
+   string symbol;
+   if(!read_string(payload, pos, order_id) || !read_string(payload, pos, symbol))
+      return false;
+   ulong side_v = 0;
+   double volume = 0.0;
+   if(!read_uvarint(payload, pos, side_v) || !read_f64_le(payload, pos, volume))
+      return false;
+   ulong order_type_v = 0;
+   if(!read_uvarint(payload, pos, order_type_v))
+      return false;
+   bool has_price, has_sl, has_tp, has_strategy, has_rationale;
+   double price, sl, tp;
+   string strategy, rationale;
+   if(!read_opt_f64(payload, pos, has_price, price) ||
+      !read_opt_f64(payload, pos, has_sl, sl) ||
+      !read_opt_f64(payload, pos, has_tp, tp) ||
+      !read_opt_string(payload, pos, has_strategy, strategy) ||
+      !read_opt_string(payload, pos, has_rationale, rationale))
+      return false;
+
+   long result_ts = (long)now_ms();
+   bool has_error = true;
+   string error = "";
+   double fill_price = 0.0;
+   double filled_volume = 0.0;
+   int status = 1; // 0 = Filled, 1 = Rejected
+
+   if(!InpAllowLiveOrders)
+     {
+      error = "live order execution is disabled by EA input";
+     }
+   else if(order_type_v != 0)
+     {
+      error = "only market orders are supported by this EA";
+     }
+   else if(volume <= 0.0 || !MathIsValidNumber(volume))
+     {
+      error = "order volume must be positive";
+     }
+   else if(side_v > 1)
+     {
+      error = "unknown order side";
+     }
+   else if(symbol != InpSymbol)
+     {
+      error = "order symbol is not the attached chart symbol";
+     }
+   else
+     {
+      MqlTradeRequest trade_request;
+      MqlTradeResult trade_result;
+      ZeroMemory(trade_request);
+      ZeroMemory(trade_result);
+      trade_request.action = TRADE_ACTION_DEAL;
+      trade_request.symbol = symbol;
+      trade_request.volume = volume;
+      if(side_v == 0)
+        {
+         trade_request.type = ORDER_TYPE_BUY;
+         if(!has_price || price <= 0.0)
+            price = SymbolInfoDouble(symbol, SYMBOL_ASK);
+        }
+      else
+        {
+         trade_request.type = ORDER_TYPE_SELL;
+         if(!has_price || price <= 0.0)
+            price = SymbolInfoDouble(symbol, SYMBOL_BID);
+        }
+      trade_request.price = price;
+      trade_request.sl = has_sl ? sl : 0.0;
+      trade_request.tp = has_tp ? tp : 0.0;
+      trade_request.deviation = 20;
+      trade_request.magic = 20261220;
+      string comment = "Aegis " + order_id;
+      if(has_rationale && StringLen(rationale) > 0)
+         comment = rationale;
+      else if(has_strategy && StringLen(strategy) > 0)
+         comment = strategy;
+      trade_request.comment = StringSubstr(comment, 0, 31);
+      if(OrderSend(trade_request, trade_result) &&
+         (trade_result.retcode == TRADE_RETCODE_DONE ||
+          trade_result.retcode == TRADE_RETCODE_PLACED))
+        {
+         has_error = false;
+         status = 0;
+         fill_price = trade_result.price > 0.0 ? trade_result.price : price;
+         filled_volume = trade_result.volume > 0.0 ? trade_result.volume : volume;
+         log_line(StringFormat("live order %s filled: %s %.4f lots @ %.5f",
+                               order_id, symbol, filled_volume, fill_price));
+        }
+      else
+        {
+         error = StringFormat("OrderSend failed: retcode %u %s (last error %d)",
+                              trade_result.retcode, trade_result.comment, GetLastError());
+        }
+     }
+
+   return send_order_result(order_id, status, fill_price, filled_volume,
+                            has_error, error, result_ts);
+  }
+
 // Processes one decrypted payload from the daemon. Returns false on a
 // protocol error that should drop the connection.
 bool handle_daemon_payload(const uchar &payload[])
@@ -820,9 +956,12 @@ bool handle_daemon_payload(const uchar &payload[])
             log_line("daemon rejected the session: " + reason);
          return false;
         }
+      case MSG_ORDER_REQUEST:
+         return handle_order_request(payload, pos);
       case MSG_BAR:
       case MSG_ORDER_UPDATE:
       case MSG_ACCOUNT:
+      case MSG_ORDER_RESULT:
          log_line("daemon sent a message type this EA does not handle yet");
          return true;
       default:
