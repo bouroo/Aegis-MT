@@ -1,8 +1,8 @@
 //! Backend abstraction over execution venues.
 //!
-//! M1 ships exactly two implementations — [`DryRunBackend`] and [`ReplayBackend`].
-//! There is deliberately no live backend type in this crate: dispatch to real
-//! money is a milestone-2 concern and the absence is enforced by test.
+//! Three implementations share the [`Backend`] trait: [`DryRunBackend`],
+//! [`ReplayBackend`], and [`LiveMt5Backend`] (orders over the authenticated MT5
+//! bridge).
 
 pub mod auth;
 pub mod backend;
@@ -10,6 +10,7 @@ pub mod bridge;
 pub mod clock;
 pub mod codec;
 pub mod dry_run;
+pub mod live;
 pub mod replay;
 
 pub use auth::{
@@ -19,13 +20,17 @@ pub use auth::{
 pub use backend::{Backend, BackendError, BackendKind, FillReport, HealthStatus};
 pub use bridge::{
     AcceptedPeer, BridgeAccount, BridgeBar, BridgeConnection, BridgeError, BridgeErrorPayload,
-    BridgeKeys, BridgeListener, BridgeMessage, BridgeOrderUpdate, BridgeSide, BridgeSignal,
-    BridgeSignalKind, BridgeTick, Challenge, ChallengeResponse, ClientIdentity,
+    BridgeKeys, BridgeListener, BridgeMessage, BridgeOrderRequest, BridgeOrderResult,
+    BridgeOrderStatus, BridgeOrderType, BridgeOrderUpdate, BridgeSide, BridgeSignal,
+    BridgeSignalKind, BridgeTick, CAP_LIVE_ORDERS, Challenge, ChallengeResponse, ClientIdentity,
     DEFAULT_CAPABILITIES, Hello, HelloAck, Reject, dial, server_handshake_with_nonce,
 };
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use codec::{Frame, FrameCodec, FrameDecodeError, FrameEncodeError};
 pub use dry_run::{DryRunBackend, SeededRng, SlippageModel};
+pub use live::{
+    DetachedExecutor, LiveExecutor, LiveExecutorHealth, LiveMt5Backend, StaticExecutor,
+};
 pub use replay::ReplayBackend;
 
 #[cfg(test)]

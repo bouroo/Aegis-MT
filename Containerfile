@@ -7,9 +7,10 @@
 # or with Podman:
 #   podman build -f Containerfile -t aegis-mt:latest .
 #
-# The daemon serves REST/WS, gRPC, and the embedded WebUI. No live trading
-# backend exists (mode=live falls back to dry-run); configuration defaults to
-# dry-run, and arm-live is an extra operator gate.
+# The daemon serves REST/WS, gRPC, the embedded WebUI, and the authenticated
+# MT5 bridge. It runs on distroless nonroot: there is no shell, curl, or tini in
+# the final image. The healthcheck is a botd mode (`--healthcheck`) and the
+# daemon handles SIGTERM itself as PID 1.
 
 FROM rust:1-trixie AS builder
 
@@ -33,50 +34,42 @@ COPY webui/dist ./webui/dist
 # cache on the builder stage only.
 RUN cargo build --release --locked -p botd -p botctl --bin botd --bin botctl
 
+# Prepare the exact filesystem tree the distroless stage needs. The numeric
+# UID/GID 65532 is the distroless `nonroot` user. /data is the only writable
+# path; it holds the SQLite audit store and must be writable by nonroot.
+RUN mkdir -p /rootfs/app/strategies/samples /rootfs/app/models /rootfs/data
+COPY aegis.toml /rootfs/app/aegis.toml
+COPY strategies /rootfs/app/strategies
+COPY models /rootfs/app/models
+COPY README.md /rootfs/app/README.md
+RUN cp target/release/botd target/release/botctl /rootfs/app/ \
+    && chmod 0755 /rootfs/app/botd /rootfs/app/botctl \
+    && chown -R 65532:65532 /rootfs/app /rootfs/data
+
 # ---------------------------------------------------------------------------
 
-FROM debian:trixie-slim AS runtime
-
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-       ca-certificates \
-       curl \
-       libssl3t64 \
-       libstdc++6 \
-       tini \
-    && rm -rf /var/lib/apt/lists/*
-
-# Run as an unprivileged user. /data is the only writable path and holds the
-# SQLite audit store (and its WAL sidecars).
-RUN groupadd --system --gid 10001 aegis \
-    && useradd --system --uid 10001 --gid 10001 --create-home --home-dir /nonexistent aegis \
-    && mkdir -p /data /app/config /app/strategies /app/models \
-    && chown -R aegis:aegis /data
+FROM gcr.io/distroless/cc-debian13:nonroot AS runtime
 
 WORKDIR /app
+COPY --from=builder --chown=65532:65532 /rootfs/ /
 
-COPY --from=builder /build/target/release/botd /usr/local/bin/botd
-COPY --from=builder /build/target/release/botctl /usr/local/bin/botctl
-COPY aegis.toml /app/aegis.toml
-COPY strategies /app/strategies
-COPY models /app/models
-COPY README.md /app/README.md
-
-# The image ships non-secret defaults. Deployment overrides bind addresses and
-# the audit path so the daemon is reachable from the compose network and
-# writes inside the mounted volume.
-ENV AEGIS__server__bind="0.0.0.0:8080" \
+# Distroless already includes glibc, libstdc++, libgcc, libssl, zlib, and CA
+# certificates. Keep the binary and shipped config read-only for nonroot.
+ENV PATH="/app:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    AEGIS__server__bind="0.0.0.0:8080" \
     AEGIS__server__grpc_bind="0.0.0.0:8081" \
     AEGIS__audit__path="/data/aegis.db" \
     AEGIS__strategy__path="/app/strategies/samples/ema_cross.ts" \
     AEGIS__decision__models_dir="/app/models" \
     RUST_LOG=info
 
-USER 10001:10001
+USER 65532:65532
 
 EXPOSE 8080 8081 8090
 
 VOLUME ["/data"]
 
-# tini reaps zombies and forwards SIGTERM so botd's graceful shutdown runs.
-ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/botd", "--config", "/app/aegis.toml"]
+HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=5 \
+    CMD ["/app/botd", "--config", "/app/aegis.toml", "--healthcheck"]
+
+ENTRYPOINT ["/app/botd", "--config", "/app/aegis.toml"]

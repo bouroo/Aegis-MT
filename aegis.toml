@@ -8,7 +8,8 @@
 # for example AEGIS__risk__max_order_lots=2.5.
 
 # Trading mode: "dry_run", "replay", or "live".
-# M1 has no live backend, so "live" still trades against the simulator.
+# Live mode requires [bridge].enabled = true, an authenticated MQ5 peer, and an
+# operator arming via `botctl arm-live`; disarmed live signals are vetoed.
 mode = "dry_run"
 
 [server]
@@ -69,7 +70,8 @@ model_weight = 0.3
 llm_weight = 0.1
 
 [bridge]
-# The M2 MT5 bridge listener. Disabled unless enabled here; the EA dials in.
+# The M2 MT5 bridge listener. Disabled unless enabled here; the EA dials in
+# and live execution additionally requires arming (`botctl arm-live`).
 # Keys are environment-only:
 #   AEGIS_BRIDGE_SESSION_KEY  — 32-byte HMAC key for the challenge-response (64 hex)
 #   AEGIS_BRIDGE_FRAME_KEY    — 32-byte HMAC key for per-frame MACs (64 hex)

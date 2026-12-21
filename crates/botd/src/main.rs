@@ -1,7 +1,10 @@
 //! `botd` — the Aegis-MT daemon.
 
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use botd::config::AegisConfig;
 use botd::service::Daemon;
@@ -17,6 +20,12 @@ struct Args {
     #[arg(long, default_value = "aegis.toml")]
     config: String,
 
+    /// Probe `GET /healthz` on the configured REST bind and exit.
+    ///
+    /// This is a shell-free healthcheck for the distroless image.
+    #[arg(long)]
+    healthcheck: bool,
+
     /// Replay recorded ticks and exit, without serving the API.
     #[arg(long)]
     replay: bool,
@@ -28,6 +37,11 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
+    if args.healthcheck {
+        return run_healthcheck(&args.config);
+    }
+
     tracing_subscriber::fmt()
         .json()
         .with_env_filter(
@@ -35,7 +49,6 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let args = Args::parse();
     let config = AegisConfig::load(&args.config)?;
     tracing::info!(mode = config.mode.as_str(), "starting botd");
 
@@ -87,6 +100,58 @@ async fn main() -> anyhow::Result<()> {
         result = bridge => result??,
     }
     Ok(())
+}
+
+/// Probes the daemon's public `/healthz` endpoint with a raw HTTP/1.1 GET.
+///
+/// The distroless runtime has no shell or `curl`, so the healthcheck is this
+/// binary mode. It loads only the non-secret config to discover the REST bind.
+fn run_healthcheck(config_path: &str) -> anyhow::Result<()> {
+    let config = AegisConfig::load(config_path)?;
+    let bind: SocketAddr = config.server.bind.parse().map_err(|error| {
+        anyhow::anyhow!(
+            "invalid server.bind {:?} for healthcheck: {error}",
+            config.server.bind
+        )
+    })?;
+    let target = healthcheck_target(bind);
+    let timeout = Duration::from_secs(3);
+    let mut stream = TcpStream::connect_timeout(&target, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+    let mut response = Vec::with_capacity(256);
+    let mut chunk = [0u8; 256];
+    while !response.contains(&b'\n') && response.len() < 1024 {
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        response.extend_from_slice(&chunk[..read]);
+    }
+    let status_line = response
+        .split(|byte| *byte == b'\n')
+        .next()
+        .unwrap_or_default();
+    let status = String::from_utf8_lossy(status_line);
+    let status = status.trim_end_matches('\r');
+    if status.starts_with("HTTP/1.1 200") || status.starts_with("HTTP/1.0 200") {
+        Ok(())
+    } else {
+        anyhow::bail!("health endpoint returned {status:?}")
+    }
+}
+
+/// Maps a wildcard bind address to the matching loopback address.
+fn healthcheck_target(bind: SocketAddr) -> SocketAddr {
+    if !bind.ip().is_unspecified() {
+        return bind;
+    }
+    let loopback = match bind.ip() {
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+    };
+    SocketAddr::new(loopback, bind.port())
 }
 
 /// Resolves when the process is asked to stop.

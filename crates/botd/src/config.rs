@@ -2,7 +2,7 @@
 //!
 //! `aegis.toml` holds non-secret settings; secrets (API token, HMAC keys) come
 //! from the environment only, with the `AEGIS__section__key` override form
-//! applied to every field.
+//! applied to every field and top-level `AEGIS__mode` / `AEGIS__arm_ttl_ms`.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -291,7 +291,7 @@ impl Default for ScoringConfig {
 /// The daemon's full configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AegisConfig {
-    /// Trading mode. M1 always starts in dry-run.
+    /// Trading mode. Defaults to dry-run.
     #[serde(default)]
     pub mode: Mode,
     #[serde(default)]
@@ -373,7 +373,25 @@ impl AegisConfig {
                 continue;
             };
             let mut parts = rest.split("__");
-            let (Some(section), Some(field)) = (parts.next(), parts.next()) else {
+            let Some(section) = parts.next() else {
+                continue;
+            };
+            let Some(field) = parts.next() else {
+                match section {
+                    "mode" => {
+                        self.mode = parse_mode(&value, key.as_str())?;
+                    }
+                    "arm_ttl_ms" => {
+                        self.arm_ttl_ms = value.parse().map_err(|_| {
+                            ConfigError::Invalid(format!("arm_ttl_ms must be a number in {key}"))
+                        })?;
+                    }
+                    other => {
+                        return Err(ConfigError::Invalid(format!(
+                            "unknown configuration key {other:?} in {key}"
+                        )));
+                    }
+                }
                 continue;
             };
             if parts.next().is_some() {
@@ -383,16 +401,7 @@ impl AegisConfig {
             }
             match section {
                 "mode" => {
-                    self.mode = match value.as_str() {
-                        "dry_run" => Mode::DryRun,
-                        "replay" => Mode::Replay,
-                        "live" => Mode::Live,
-                        other => {
-                            return Err(ConfigError::Invalid(format!(
-                                "unknown mode {other:?} in {key}"
-                            )));
-                        }
-                    };
+                    self.mode = parse_mode(&value, key.as_str())?;
                 }
                 "server" => match field {
                     "bind" => self.server.bind = value,
@@ -639,6 +648,18 @@ impl AegisConfig {
             max_spread: Vec::new(),
             max_orders_per_window: self.risk.max_orders_per_window,
         }
+    }
+}
+
+/// Parses a top-level `AEGIS__mode` override.
+fn parse_mode(value: &str, key: &str) -> Result<Mode, ConfigError> {
+    match value {
+        "dry_run" => Ok(Mode::DryRun),
+        "replay" => Ok(Mode::Replay),
+        "live" => Ok(Mode::Live),
+        other => Err(ConfigError::Invalid(format!(
+            "unknown mode {other:?} in {key}"
+        ))),
     }
 }
 

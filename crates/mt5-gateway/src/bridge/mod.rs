@@ -34,9 +34,10 @@ use crate::codec::{Frame, FrameCodec, FrameDecodeError, MAX_FRAME_BYTES};
 
 pub use message::{
     BRIDGE_PROTOCOL_VERSION, BridgeAccount, BridgeBar, BridgeErrorPayload, BridgeMessage,
-    BridgeOrderUpdate, BridgeSide, BridgeSignal, BridgeSignalKind, BridgeTick, CAP_ACCOUNT,
-    CAP_BARS, CAP_HEARTBEAT, CAP_ORDER_UPDATES, CAP_SIGNALS, CAP_TICKS, Challenge,
-    ChallengeResponse, DEFAULT_CAPABILITIES, Hello, HelloAck, Reject,
+    BridgeOrderRequest, BridgeOrderResult, BridgeOrderStatus, BridgeOrderType, BridgeOrderUpdate,
+    BridgeSide, BridgeSignal, BridgeSignalKind, BridgeTick, CAP_ACCOUNT, CAP_BARS, CAP_HEARTBEAT,
+    CAP_LIVE_ORDERS, CAP_ORDER_UPDATES, CAP_SIGNALS, CAP_TICKS, Challenge, ChallengeResponse,
+    DEFAULT_CAPABILITIES, Hello, HelloAck, Reject,
 };
 
 /// Size of a frame MAC on the wire.
@@ -486,6 +487,8 @@ fn message_name(message: &BridgeMessage) -> &'static str {
         BridgeMessage::Signal(_) => "Signal",
         BridgeMessage::Heartbeat => "Heartbeat",
         BridgeMessage::Error(_) => "Error",
+        BridgeMessage::OrderRequest(_) => "OrderRequest",
+        BridgeMessage::OrderResult(_) => "OrderResult",
     }
 }
 

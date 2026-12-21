@@ -5,11 +5,7 @@ sandboxed JavaScript/TypeScript strategies, gates every order through a
 deterministic risk engine, and records every decision in an auditable SQLite
 trail.
 
-**Milestones 1 through 5 are complete. This is the current beta release (v0.1.0-beta.2).** The daemon is headless and fully testable,
-and cannot reach real money: the dispatch layer can only build a dry-run or
-replay backend, and there is no live backend type in the codebase. M2 adds the
-authenticated MT5 bridge (daemon listener + MQ5 dial-out client) and tick
-recording into the replay source.
+**Milestones 1 through 5 are complete. This is the current beta release (v0.1.0-beta.2).** The daemon is headless and fully testable. Dry-run and replay remain the defaults. Live trading is an explicit opt-in: it requires `mode = "live"`, an enabled authenticated MT5 bridge peer, and an operator arming with a bounded TTL. Approved orders cross that bridge as `OrderRequest` frames; the MQ5 EA executes market orders and returns an `OrderResult`. A disarmed daemon fails closed and never sends a live order.
 
 ## Layout
 
@@ -17,7 +13,7 @@ recording into the replay source.
 crates/
   domain/          shared types (Tick, Bar, Signal, OrderRequest, RiskDecision, ...)
   risk-engine/     pure `evaluate(ctx, req, config) -> RiskDecision`
-  mt5-gateway/     Backend trait, DryRunBackend, ReplayBackend, frame codec, HMAC
+  mt5-gateway/     Backend trait, DryRun/Replay/Live backends, frame codec, HMAC
   js-ea-runtime/   QuickJS sandbox, swc TypeScript transpile, quotas, hot reload
   control-api/     proto/ + ControlService + gRPC and REST/WS adapters
   botd/            orchestrator, config, audit store, arm state, binaries
@@ -148,7 +144,7 @@ another symbol.
 
 The engine is a pure function — no I/O, no clock, no async — so it can be
 property-tested. Its vetoes are absolute: no client, configuration, or model
-can override one. The M1 checks are:
+can override one. The core checks are:
 
 | Check | Rule name |
 | --- | --- |
@@ -183,23 +179,29 @@ export AEGIS_BRIDGE_FRAME_KEY=$(openssl rand -hex 32)
 ```
 
 The EA sends ticks (recorded into `ticks` for later replay) and candidate
-signals (gated by the arbiter and risk engine like any EA signal). The bridge
-provides authentication and integrity via HMAC-SHA256, not confidentiality;
-run it over WireGuard/stunnel, since `SocketConnect` is raw TCP without TLS.
-See `docs/BRIDGE_PROTOCOL.md` for the wire format and validation checklist.
+signals (gated by the arbiter and risk engine like any EA signal). In live mode
+the daemon also sends approved `OrderRequest` frames over the same authenticated
+connection; the EA executes market orders with MQL5 `OrderSend` and returns an
+`OrderResult`. The bridge provides authentication and integrity via HMAC-SHA256,
+not confidentiality; run it over WireGuard/stunnel, since `SocketConnect` is raw
+TCP without TLS. See `docs/BRIDGE_PROTOCOL.md` for the v2 wire format and
+validation checklist.
 
 ## Live trading
 
-Live trading requires two independent things:
+Live trading requires all of the following:
 
-1. the configuration says `mode = "live"`, **and**
-2. an operator arms the daemon with `botctl arm-live --confirm <token>`, valid
+1. the configuration says `mode = "live"`,
+2. `[bridge].enabled = true` and an authenticated MQ5 EA is connected, **and**
+3. an operator arms the daemon with `botctl arm-live --confirm <token>`, valid
    for a bounded TTL.
 
-Either alone is not enough, a restart clears the arming, and every arm, disarm,
-pause, and flatten is audited. In M1 the arming state machine is fully
-implemented and audited, but the dispatch layer is hard-stubbed: there is no
-live backend to arm towards.
+Either gate alone is not enough, a restart clears the arming, and every arm,
+disarm, pause, and flatten is audited. While disarmed, live signals are vetoed
+with `live_not_armed` and no order leaves the daemon. Once armed, the arbiter
+and risk engine still run; only their approved `OrderRequest` frames are sent to
+the EA. A live configuration with no bridge peer fails closed rather than
+falling back to the simulator.
 
 ## The audit trail
 
@@ -231,13 +233,15 @@ docker compose up --build -d
 curl -fsS http://127.0.0.1:8080/healthz
 ```
 
-The image runs `botd` as an unprivileged user, stores the audit SQLite database
-in the `/data` volume, embeds the WebUI, and exposes REST/WS (`8080`), gRPC
-(`8081`), and the bridge port (`8090`) on localhost by default. Set
-`AEGIS_BIND_ADDR`, `AEGIS_GRPC_BIND_ADDR`, or `AEGIS_BRIDGE_BIND_ADDR` to
-change host exposure; put a TLS reverse proxy or WireGuard in front for remote
-access. `AEGIS__*` overrides in compose configure the strategy, decision models,
-and bridge inside the container.
+The image runs `botd` as the distroless nonroot user (UID/GID `65532`), stores
+the audit SQLite database in the `/data` volume, embeds the WebUI, and exposes
+REST/WS (`8080`), gRPC (`8081`), and the bridge port (`8090`) on localhost by
+default. The final image has no shell, `curl`, or `tini`; Docker/Compose
+healthchecks use `/app/botd --healthcheck`, and botd handles SIGTERM itself as
+PID 1. Set `AEGIS_BIND_ADDR`, `AEGIS_GRPC_BIND_ADDR`, or
+`AEGIS_BRIDGE_BIND_ADDR` to change host exposure; put a TLS reverse proxy or
+WireGuard in front for remote access. `AEGIS__*` overrides in compose configure
+the mode, strategy, decision models, and bridge inside the container.
 
 See `docs/DEPLOYMENT.md` for build details, secrets, backups, and bridge tunnel
 notes.

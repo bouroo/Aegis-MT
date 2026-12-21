@@ -1,7 +1,7 @@
 # Architecture
 
-This document describes the Aegis-MT system as built in Milestone 1, with the
-later milestones sketched where they affect M1's shape.
+This document describes the current Aegis-MT system, including the M2 live MT5
+bridge path.
 
 ## The pipeline
 
@@ -63,7 +63,7 @@ context shape.
 
 ### `mt5-gateway`
 
-The `Backend` trait and its two implementations:
+The `Backend` trait and its three implementations:
 
 - **`DryRunBackend`** — simulated fills from the latest quote, with a seeded
   xorshift RNG for slippage. The same input sequence always produces identical
@@ -71,14 +71,17 @@ The `Backend` trait and its two implementations:
 - **`ReplayBackend`** — replays a recorded tick series and advances a
   `ManualClock` to each recorded timestamp, so every downstream timestamp is
   reproducible.
+- **`LiveMt5Backend`** — sends only arbiter- and risk-approved orders over the
+  authenticated MT5 bridge. It fails closed when no peer is attached or the
+  live arm gate is disarmed; `OrderResult` frames supply the fill or rejection.
 
 The crate also holds the M2 bridge transport (`bridge/`): message payloads,
 the frame codec, HMAC challenge-response, per-frame MACs, and the
 authenticated listener/handshake (client and server halves). It has the
 injectable `Clock` trait and a `Backend::publish_tick` hook so bridge ticks
-price orders. **There is still no live backend type.** `BackendKind` has
-exactly two variants, so adding one would not compile without also adding it
-to the dispatch factory.
+price orders. Protocol v2 appends `OrderRequest`/`OrderResult` variants for
+live execution; the live backend's transport is the daemon's authenticated
+bridge session.
 
 ### `js-ea-runtime`
 
@@ -136,7 +139,7 @@ The daemon. It owns:
   separate reader connections so writes never block reads),
 - the **orchestrator** (the pipeline above),
 - the **arm state machine**,
-- the **backend factory** (dry-run or replay, never live),
+- the **backend factory** (dry-run, replay, or live over the authenticated bridge),
 - the **bridge runtime** (`bridge.rs`): listener, peer session, tick/signal
   ingestion and replay recording.
 
@@ -156,21 +159,19 @@ The daemon. It owns:
 ## The arm state machine
 
 ```
-        config mode = "live"        token matches        TTL expires
-DryRun ─────────────────────▶ Armed ───────────────▶ DryRun
+       config mode = "live"        token matches        TTL expires
+Disarmed ───────────────────▶ Armed ───────────────▶ Disarmed
                                 ▲                       │
                                 └───── botctl arm-live ─┘
                                         (within TTL)
 ```
 
-Two independent conditions gate live trading: the configuration must say
-`mode = "live"`, and an operator must arm with the confirmation token. The
-arming is valid for a bounded TTL and is cleared by a restart. Every arm,
-disarm, pause, resume, and flatten is audited.
-
-In M1 the machine is fully implemented and audited, but the dispatch layer
-ignores the armed state and always routes to dry-run or replay. That is a
-hard stub, not a configuration switch: `BackendKind` has no live variant.
+Three conditions gate live trading: the configuration must say `mode = "live"`,
+the bridge must have an authenticated MT5 peer, and an operator must arm with
+the confirmation token. The arming is valid for a bounded TTL and is cleared
+by a restart. Every arm, disarm, pause, resume, and flatten is audited. A
+disarmed live dispatch is vetoed as `live_not_armed`; it never reaches the
+backend.
 
 ## The audit schema
 
@@ -204,7 +205,9 @@ diffing the audit output.
   HMAC challenge-response plus a per-frame MAC gives authenticity and
   integrity; confidentiality needs a tunnel. Bridge ticks are recorded into the
   `ticks` replay source and bridge signals run through the arbiter and risk
-  engine. See `docs/BRIDGE_PROTOCOL.md`.
+  engine. Protocol v2 adds approved `OrderRequest` frames to the EA and
+  terminal `OrderResult` frames back; the EA executes market orders with
+  `OrderSend`. See `docs/BRIDGE_PROTOCOL.md`.
 - **M3 — Decision models and the LLM router (done).** `decision-models` runs a
   shared eight-feature pipeline and two versioned ONNX models (softmax regime
   classifier, sigmoid setup scorer) via ONNX Runtime. `llm-router` calls an

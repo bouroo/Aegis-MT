@@ -7,6 +7,9 @@
 # (and AEGIS_GRPC_BIND_ADDR as needed), with a TLS reverse proxy or WireGuard
 # in front, if remote access is required. All secrets are env-only, never
 # baked into the image.
+#
+# The runtime image is distroless nonroot: no shell, curl, or tini. The
+# healthcheck calls botd's shell-free `--healthcheck` mode.
 
 services:
   botd:
@@ -15,7 +18,6 @@ services:
       dockerfile: Containerfile
     image: aegis-mt:local
     restart: unless-stopped
-    init: true
     environment:
       AEGIS_API_TOKEN: ${AEGIS_API_TOKEN:?set AEGIS_API_TOKEN in .env}
       AEGIS_ARM_TOKEN: ${AEGIS_ARM_TOKEN:-}
@@ -23,6 +25,8 @@ services:
       # Optional bridge keys; required only when AEGIS__bridge__enabled=true.
       AEGIS_BRIDGE_SESSION_KEY: ${AEGIS_BRIDGE_SESSION_KEY:-}
       AEGIS_BRIDGE_FRAME_KEY: ${AEGIS_BRIDGE_FRAME_KEY:-}
+      # dry_run by default; live requires arming and an enabled bridge.
+      AEGIS__mode: ${AEGIS_MODE:-dry_run}
       # Bind inside the container; host publishing below controls exposure.
       AEGIS__server__bind: 0.0.0.0:8080
       AEGIS__server__grpc_bind: 0.0.0.0:8081
@@ -43,9 +47,10 @@ services:
       test:
         [
           "CMD",
-          "curl",
-          "-fsS",
-          "http://127.0.0.1:8080/healthz",
+          "/app/botd",
+          "--config",
+          "/app/aegis.toml",
+          "--healthcheck",
         ]
       interval: 15s
       timeout: 5s
