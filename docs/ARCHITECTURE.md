@@ -151,7 +151,8 @@ The daemon. It owns:
   the arbiter creates these; EAs and LLMs cannot.
 - **RiskDecision** — `Allow | ReduceTo(lots) | Veto { rule, detail }`.
 - **pause** — stop opening new positions; existing SL/TP stay terminal-managed.
-- **flatten** — close all positions, cancel pending orders, then pause.
+- **flatten** — close every tracked position with an opposing market order,
+  then pause.
 - **kill-switch (lock)** — flatten, then require an explicit `resume`.
 - **TraceId** — a ULID per tick/bar flowing through all stages; every audit
   row carries it.
@@ -171,7 +172,9 @@ the bridge must have an authenticated MT5 peer, and an operator must arm with
 the confirmation token. The arming is valid for a bounded TTL and is cleared
 by a restart. Every arm, disarm, pause, resume, and flatten is audited. A
 disarmed live dispatch is vetoed as `live_not_armed`; it never reaches the
-backend.
+backend. `Exit` signals and `flatten` submit opposing market orders for tracked
+positions and use `evaluate_close`, which permits closes while paused while
+keeping the kill-switch veto absolute.
 
 ## The audit schema
 
@@ -205,8 +208,8 @@ diffing the audit output.
   HMAC challenge-response plus a per-frame MAC gives authenticity and
   integrity; confidentiality needs a tunnel. Bridge ticks are recorded into the
   `ticks` replay source and bridge signals run through the arbiter and risk
-  engine. Protocol v2 adds approved `OrderRequest` frames to the EA and
-  terminal `OrderResult` frames back; the EA executes market orders with
+  engine. Protocol v2 adds approved open or close `OrderRequest` frames to the
+  EA and terminal `OrderResult` frames back; the EA executes market orders with
   `OrderSend`. See `docs/BRIDGE_PROTOCOL.md`.
 - **M3 — Decision models and the LLM router (done).** `decision-models` runs a
   shared eight-feature pipeline and two versioned ONNX models (softmax regime

@@ -255,11 +255,56 @@ impl Orchestrator {
     }
 
     /// Flattens every position and pauses the pipeline.
-    pub fn flatten_all(&self) -> u32 {
-        let mut state = self.state.lock().expect("state poisoned");
-        let closed = state.positions.len() as u32;
-        state.positions.clear();
-        state.paused = true;
+    ///
+    /// Each open position is closed through the backend with an opposing
+    /// market order evaluated by [`risk_engine::evaluate_close`]. A failed
+    /// close leaves the local position visible rather than reporting a false
+    /// flat.
+    pub async fn flatten_all(&self) -> u32 {
+        // Stop new entries before closing; evaluate_close still permits the
+        // risk-reducing closes while the pipeline is paused.
+        self.pause();
+        let positions = self.positions();
+        let trace_id = TraceId::new();
+        let mut closed = 0_u32;
+
+        for position in positions {
+            let request = Self::close_request(
+                &position,
+                trace_id,
+                Some("flatten".to_string()),
+                Some("flatten all positions".to_string()),
+            );
+            let decision = self.close_risk_decision(&request);
+            self.audit_risk(trace_id, &decision, &request, 0);
+            match decision {
+                RiskDecision::Veto { .. } => {
+                    Counters::bump(&self.counters.vetoes);
+                }
+                RiskDecision::Allow | RiskDecision::ReduceTo(_) => {
+                    match self.dispatch(request, trace_id).await {
+                        Ok(_) => {
+                            if self.position_for(&position.symbol).is_none() {
+                                closed += 1;
+                            } else {
+                                tracing::warn!(
+                                    symbol = %position.symbol,
+                                    "flatten close left a residual position"
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                symbol = %position.symbol,
+                                error = %error,
+                                "flatten close failed"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         closed
     }
 
@@ -335,8 +380,21 @@ impl Orchestrator {
         let mut dispatched = Vec::new();
 
         for (signal, provenance) in accepted {
-            let Some(request) = Self::to_order_request(&signal, trace_id) else {
-                continue;
+            let request = if signal.kind == SignalKind::Exit {
+                let Some(position) = self.position_for(&signal.symbol) else {
+                    continue;
+                };
+                Self::close_request(
+                    &position,
+                    trace_id,
+                    Some(signal.ea.clone()),
+                    signal.rationale.clone(),
+                )
+            } else {
+                let Some(request) = Self::to_order_request(&signal, trace_id) else {
+                    continue;
+                };
+                request
             };
             let decision = if self.backend.kind() == BackendKind::Live
                 && !self.live_dispatch_armed()
@@ -346,6 +404,8 @@ impl Orchestrator {
                     detail: "live trading is not armed; arm with the operator confirmation token"
                         .into(),
                 }
+            } else if signal.kind == SignalKind::Exit {
+                self.evaluate_close(&request)
             } else {
                 self.evaluate_risk(&request, tick)
             };
@@ -430,16 +490,12 @@ impl Orchestrator {
         out
     }
 
-    /// Turns a signal into a concrete order request.
+    /// Turns an entry signal into a concrete order request.
     fn to_order_request(signal: &Signal, trace_id: TraceId) -> Option<OrderRequest> {
         let side = match signal.kind {
             SignalKind::EnterLong => OrderSide::Buy,
             SignalKind::EnterShort => OrderSide::Sell,
-            SignalKind::Exit => {
-                // An exit closes existing exposure; it is handled by the
-                // position tracker rather than by opening an opposing order.
-                return None;
-            }
+            SignalKind::Exit => return None,
         };
         Some(OrderRequest {
             trace_id,
@@ -455,7 +511,38 @@ impl Orchestrator {
         })
     }
 
-    /// Asks the risk engine about a request.
+    /// Builds the opposing market order that closes one tracked position.
+    fn close_request(
+        position: &Position,
+        trace_id: TraceId,
+        strategy: Option<String>,
+        rationale: Option<String>,
+    ) -> OrderRequest {
+        OrderRequest {
+            trace_id,
+            symbol: position.symbol.clone(),
+            side: position.side.opposite(),
+            lots: position.volume,
+            order_type: domain::OrderType::Market,
+            price: None,
+            sl: None,
+            tp: None,
+            strategy,
+            rationale,
+        }
+    }
+
+    /// Tracks the current position for a symbol, if any.
+    fn position_for(&self, symbol: &str) -> Option<Position> {
+        self.state
+            .lock()
+            .expect("state poisoned")
+            .positions
+            .get(symbol)
+            .cloned()
+    }
+
+    /// Asks the risk engine about an opening request.
     fn evaluate_risk(&self, request: &OrderRequest, tick: &Tick) -> RiskDecision {
         let ctx = self.risk_context();
         let config = self.risk_config();
@@ -464,6 +551,26 @@ impl Orchestrator {
             ask: tick.ask,
         };
         risk_engine::evaluate(&ctx, request, &config, Some(quote))
+    }
+
+    /// Gate for close orders: paused pipelines may still close exposure, while
+    /// the kill-switch remains absolute.
+    fn evaluate_close(&self, request: &OrderRequest) -> RiskDecision {
+        let ctx = self.risk_context();
+        let config = self.risk_config();
+        risk_engine::evaluate_close(&ctx, &request.symbol, request.side, request.lots, &config)
+    }
+
+    /// Live-armed gate is shared by opening and closing dispatches.
+    fn close_risk_decision(&self, request: &OrderRequest) -> RiskDecision {
+        if self.backend.kind() == BackendKind::Live && !self.live_dispatch_armed() {
+            return RiskDecision::Veto {
+                rule: "live_not_armed".into(),
+                detail: "live trading is not armed; arm with the operator confirmation token"
+                    .into(),
+            };
+        }
+        self.evaluate_close(request)
     }
 
     /// Submits an approved request to the backend.

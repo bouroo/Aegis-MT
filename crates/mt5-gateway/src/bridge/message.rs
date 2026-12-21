@@ -353,11 +353,11 @@ pub struct BridgeSignal {
     pub symbol: String,
     pub kind: BridgeSignalKind,
     pub confidence: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub sl: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub tp: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub rationale: Option<String>,
 }
 

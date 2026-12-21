@@ -238,6 +238,17 @@ async fn replay_backend_fills_at_recorded_price() {
 }
 
 #[tokio::test]
+async fn replay_backend_nets_an_opposing_close() {
+    let backend = ReplayBackend::new(vec![tick(1000, "EURUSD", 1.1000, 1.1002)]);
+    backend.next_tick().await.unwrap().unwrap();
+    backend.submit_order(request("EURUSD", 1.0)).await.unwrap();
+    let mut close = request("EURUSD", 1.0);
+    close.side = OrderSide::Sell;
+    backend.submit_order(close).await.unwrap();
+    assert_eq!(backend.positions().await.unwrap().len(), 0);
+}
+
+#[tokio::test]
 async fn backend_kind_is_reported() {
     assert_eq!(DryRunBackend::with_seed(1).kind(), BackendKind::DryRun);
     assert_eq!(ReplayBackend::new(Vec::new()).kind(), BackendKind::Replay);
