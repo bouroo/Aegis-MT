@@ -7,8 +7,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use super::message::{
-    BRIDGE_PROTOCOL_VERSION, BridgeErrorPayload, BridgeMessage, BridgeSignal, BridgeSignalKind,
-    BridgeTick, DEFAULT_CAPABILITIES, Hello, HelloAck, Reject,
+    BRIDGE_PROTOCOL_VERSION, BridgeErrorPayload, BridgeMessage, BridgeOrderRequest,
+    BridgeOrderResult, BridgeOrderStatus, BridgeOrderType, BridgeSide, BridgeSignal,
+    BridgeSignalKind, BridgeTick, DEFAULT_CAPABILITIES, Hello, HelloAck, Reject,
 };
 use super::{BridgeConnection, BridgeError, BridgeKeys, server_handshake_with_nonce};
 use crate::auth::{FrameMac, SessionNonce, frame_mac, verify_frame_mac};
@@ -68,6 +69,34 @@ async fn messages_roundtrip_through_postcard() {
             code: "bad".into(),
             message: "nope".into(),
         }),
+        BridgeMessage::OrderRequest(BridgeOrderRequest {
+            order_id: "live-00000001".into(),
+            symbol: "EURUSD".into(),
+            side: BridgeSide::Buy,
+            volume: 1.0,
+            order_type: BridgeOrderType::Market,
+            price: None,
+            sl: Some(1.09),
+            tp: None,
+            strategy: Some("ema_cross".into()),
+            rationale: Some("ema cross".into()),
+        }),
+        BridgeMessage::OrderResult(BridgeOrderResult {
+            order_id: "live-00000001".into(),
+            status: BridgeOrderStatus::Filled,
+            fill_price: 1.1002,
+            filled_volume: 1.0,
+            error: None,
+            ts: 1_700_000_000_000,
+        }),
+        BridgeMessage::OrderResult(BridgeOrderResult {
+            order_id: "live-00000002".into(),
+            status: BridgeOrderStatus::Rejected,
+            fill_price: 0.0,
+            filled_volume: 0.0,
+            error: Some("market closed".into()),
+            ts: 1_700_000_001_000,
+        }),
     ];
     for message in messages {
         let bytes = postcard::to_allocvec(&message).unwrap();
@@ -84,7 +113,38 @@ fn message_variant_indices_are_pinned() {
         capabilities: DEFAULT_CAPABILITIES,
     }))
     .unwrap();
-    assert_eq!(hello, vec![0x00, 0x01, 0x31]);
+    assert_eq!(hello, vec![0x00, 0x02, 0x71]);
+
+    // Live order messages are appended after every v1 variant so existing
+    // variant indices 0..=12 remain byte-stable.
+    let request = postcard::to_allocvec(&BridgeMessage::OrderRequest(BridgeOrderRequest {
+        order_id: String::new(),
+        symbol: String::new(),
+        side: BridgeSide::Buy,
+        volume: 0.0,
+        order_type: BridgeOrderType::Market,
+        price: None,
+        sl: None,
+        tp: None,
+        strategy: None,
+        rationale: None,
+    }))
+    .unwrap();
+    let mut expected_request = vec![0x0d, 0x00, 0x00, 0x00];
+    expected_request.extend_from_slice(&[0u8; 8]); // volume f64
+    expected_request.extend_from_slice(&[0u8; 6]); // order type + 5 option tags
+    assert_eq!(request, expected_request);
+
+    let result = postcard::to_allocvec(&BridgeMessage::OrderResult(BridgeOrderResult {
+        order_id: String::new(),
+        status: BridgeOrderStatus::Filled,
+        fill_price: 0.0,
+        filled_volume: 0.0,
+        error: None,
+        ts: 0,
+    }))
+    .unwrap();
+    assert_eq!(result[0], 0x0e);
 
     assert_eq!(
         postcard::to_allocvec(&BridgeMessage::Ready).unwrap(),
@@ -101,6 +161,32 @@ fn message_variant_indices_are_pinned() {
         .unwrap(),
         vec![0x05, 0x02, b'n', b'o']
     );
+}
+
+#[test]
+fn live_order_payloads_have_stable_postcard_layout() {
+    // MQ5 reads/writes these fields in order. Option<T> is a one-byte tag
+    // followed by the value when present; f64 is little-endian IEEE-754.
+    let request = BridgeMessage::OrderRequest(BridgeOrderRequest {
+        order_id: "live-00000001".into(),
+        symbol: "EURUSD".into(),
+        side: BridgeSide::Sell,
+        volume: 0.5,
+        order_type: BridgeOrderType::Market,
+        price: Some(1.1),
+        sl: None,
+        tp: Some(1.2),
+        strategy: None,
+        rationale: Some("test".into()),
+    });
+    let bytes = postcard::to_allocvec(&request).unwrap();
+    assert_eq!(bytes[0], 0x0d);
+    // String length prefix is a varint; the first field is "live-00000001".
+    assert_eq!(bytes[1], 13);
+    assert_eq!(&bytes[2..15], b"live-00000001");
+    // The decoded value must round-trip exactly.
+    let decoded: BridgeMessage = postcard::from_bytes(&bytes).unwrap();
+    assert_eq!(decoded, request);
 }
 
 #[test]

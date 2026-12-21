@@ -8,11 +8,12 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use botd::arm::{ArmState, ArmStateMachine};
 use botd::audit::AuditStore;
-use botd::config::AegisConfig;
+use botd::config::{AegisConfig, Mode};
 use botd::orchestrator::Orchestrator;
 use botd::service::Daemon;
-use domain::Tick;
+use domain::{OrderRequest, OrderSide, OrderType, Tick, TraceId};
 
 /// A deterministic price series with a rising and a falling leg, so the EMA
 /// crossover actually fires.
@@ -300,6 +301,91 @@ async fn low_confidence_signals_never_reach_the_risk_engine() {
     assert_eq!(dispatched.len(), 0);
     assert_eq!(orchestrator.counters().snapshot().rejected_signals, 1);
     assert_eq!(orchestrator.counters().snapshot().orders, 0);
+
+    let _ = std::fs::remove_file(&db);
+}
+
+#[tokio::test]
+async fn live_dispatch_requires_arming_and_then_succeeds() {
+    let db = temp_db("e2e_live_arm");
+    let audit = AuditStore::open(std::path::Path::new(&db)).unwrap();
+    let backend = Arc::new(mt5_gateway::LiveMt5Backend::new(
+        Arc::new(mt5_gateway::StaticExecutor::filled_at(1.1002)),
+        Box::new(mt5_gateway::SystemClock),
+    ));
+    let arm = Arc::new(ArmStateMachine::new(
+        Mode::Live,
+        std::time::Duration::from_secs(60),
+    ));
+    let orchestrator = Orchestrator::new(
+        backend,
+        Arc::clone(&audit),
+        risk_engine::RiskConfig::default(),
+    )
+    .with_live_arm(Arc::clone(&arm));
+
+    let signal = domain::Signal {
+        ea: "test".into(),
+        symbol: "EURUSD".into(),
+        kind: domain::SignalKind::EnterLong,
+        confidence: 0.9,
+        sl: Some(1.09),
+        tp: Some(1.11),
+        rationale: Some("arm test".into()),
+    };
+    let quote = tick(1_000, 1.1000);
+
+    let dispatched = orchestrator
+        .process_tick(&quote, vec![signal.clone()])
+        .await;
+    assert!(
+        dispatched.is_empty(),
+        "an unarmed live venue must not dispatch"
+    );
+    let counters = orchestrator.counters().snapshot();
+    assert_eq!(counters.orders, 0);
+    assert_eq!(counters.fills, 0);
+    assert_eq!(counters.vetoes, 1);
+
+    audit.flush().unwrap();
+    let risk_rows = audit.query(Some("risk_decisions"), Some(10), None).unwrap();
+    assert!(
+        risk_rows
+            .iter()
+            .any(|row| row.json.contains("\"live_not_armed\"")),
+        "the unarmed veto must be audited: {risk_rows:?}"
+    );
+
+    let request = OrderRequest {
+        trace_id: TraceId::new(),
+        symbol: "EURUSD".into(),
+        side: OrderSide::Buy,
+        lots: 1.0,
+        order_type: OrderType::Market,
+        price: None,
+        sl: Some(1.09),
+        tp: Some(1.11),
+        strategy: Some("test".into()),
+        rationale: None,
+    };
+    assert!(
+        orchestrator
+            .dispatch(request, TraceId::new())
+            .await
+            .is_err(),
+        "direct live dispatch must also be refused while disarmed"
+    );
+
+    let outcome = arm.arm("test-token", "test-token");
+    assert_eq!(outcome.state, ArmState::Armed);
+    assert!(orchestrator.live_dispatch_armed());
+
+    let dispatched = orchestrator.process_tick(&quote, vec![signal]).await;
+    assert_eq!(dispatched.len(), 1, "an armed live venue must dispatch");
+    let counters = orchestrator.counters().snapshot();
+    assert_eq!(counters.orders, 1);
+    assert_eq!(counters.fills, 1);
+    assert_eq!(orchestrator.positions().len(), 1);
 
     let _ = std::fs::remove_file(&db);
 }

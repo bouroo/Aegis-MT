@@ -15,7 +15,7 @@ pub mod service;
 
 pub use arm::{ArmState, ArmStateMachine};
 pub use audit::{AuditError, AuditRow, AuditStore};
-pub use backend_factory::{BackendFactory, build_backend};
+pub use backend_factory::{BackendFactory, build_backend, build_backend_with_live};
 pub use config::{AegisConfig, ConfigError, DecisionConfig, LlmConfig, ScoringConfig};
 pub use control::{DaemonControlService, RiskPatch};
 pub use orchestrator::{Orchestrator, PipelineCounters};

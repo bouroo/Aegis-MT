@@ -20,6 +20,7 @@ pub enum BackendError {
 pub enum BackendKind {
     DryRun,
     Replay,
+    Live,
 }
 
 impl BackendKind {
@@ -29,6 +30,7 @@ impl BackendKind {
         match self {
             Self::DryRun => "dry_run",
             Self::Replay => "replay",
+            Self::Live => "live",
         }
     }
 }
