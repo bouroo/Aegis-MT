@@ -111,11 +111,11 @@ docker compose logs -f botd
 docker compose restart botd
 docker compose down              # keeps the aegis-data volume
 docker compose down -v           # deletes the audit store volume
+```
 
 The image has no shell. Run binaries directly, for example:
 
 ```sh
-docker compose exec botd botctl status --json
-docker compose exec botd botd --config /app/aegis.toml --healthcheck
-```
+docker compose exec botd /app/botctl status --json
+docker compose exec botd /app/botd --config /app/aegis.toml --healthcheck
 ```
