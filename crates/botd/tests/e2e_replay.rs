@@ -390,6 +390,123 @@ async fn live_dispatch_requires_arming_and_then_succeeds() {
     let _ = std::fs::remove_file(&db);
 }
 
+#[tokio::test]
+async fn live_exit_closes_the_position_with_an_opposing_market_order() {
+    let db = temp_db("e2e_live_exit");
+    let audit = AuditStore::open(std::path::Path::new(&db)).unwrap();
+    let backend = Arc::new(mt5_gateway::LiveMt5Backend::new(
+        Arc::new(mt5_gateway::StaticExecutor::filled_at(1.1002)),
+        Box::new(mt5_gateway::SystemClock),
+    ));
+    let arm = Arc::new(ArmStateMachine::new(
+        Mode::Live,
+        std::time::Duration::from_secs(60),
+    ));
+    let orchestrator = Orchestrator::new(
+        backend,
+        Arc::clone(&audit),
+        risk_engine::RiskConfig::default(),
+    )
+    .with_live_arm(Arc::clone(&arm));
+    arm.arm("test-token", "test-token");
+
+    let entry = domain::Signal {
+        ea: "test".into(),
+        symbol: "EURUSD".into(),
+        kind: domain::SignalKind::EnterLong,
+        confidence: 0.9,
+        sl: Some(1.09),
+        tp: Some(1.11),
+        rationale: Some("entry".into()),
+    };
+    let exit = domain::Signal {
+        ea: "test".into(),
+        symbol: "EURUSD".into(),
+        kind: domain::SignalKind::Exit,
+        confidence: 0.8,
+        sl: None,
+        tp: None,
+        rationale: Some("exit".into()),
+    };
+    let quote = tick(2_000, 1.1000);
+
+    orchestrator.process_tick(&quote, vec![entry]).await;
+    assert_eq!(orchestrator.positions().len(), 1);
+
+    arm.disarm();
+    let blocked = orchestrator.process_tick(&quote, vec![exit.clone()]).await;
+    assert!(
+        blocked.is_empty(),
+        "a disarmed live venue must not dispatch a close"
+    );
+    assert_eq!(orchestrator.positions().len(), 1);
+    assert_eq!(orchestrator.counters().snapshot().orders, 1);
+    arm.arm("test-token", "test-token");
+    orchestrator.pause();
+
+    let dispatched = orchestrator.process_tick(&quote, vec![exit]).await;
+    assert_eq!(dispatched.len(), 1, "an armed exit must close the position");
+    assert_eq!(orchestrator.counters().snapshot().orders, 2);
+    assert_eq!(orchestrator.counters().snapshot().fills, 2);
+    assert_eq!(orchestrator.positions().len(), 0);
+
+    audit.flush().unwrap();
+    let orders = audit.query(Some("orders"), Some(10), None).unwrap();
+    assert!(
+        orders
+            .iter()
+            .any(|row| row.json.contains("\"side\":\"sell\"")),
+        "the exit must dispatch an opposing sell order: {orders:?}"
+    );
+
+    let _ = std::fs::remove_file(&db);
+}
+
+#[tokio::test]
+async fn live_flatten_closes_positions_and_pauses() {
+    let db = temp_db("e2e_live_flatten");
+    let audit = AuditStore::open(std::path::Path::new(&db)).unwrap();
+    let backend = Arc::new(mt5_gateway::LiveMt5Backend::new(
+        Arc::new(mt5_gateway::StaticExecutor::filled_at(1.1002)),
+        Box::new(mt5_gateway::SystemClock),
+    ));
+    let arm = Arc::new(ArmStateMachine::new(
+        Mode::Live,
+        std::time::Duration::from_secs(60),
+    ));
+    let orchestrator = Orchestrator::new(
+        backend,
+        Arc::clone(&audit),
+        risk_engine::RiskConfig::default(),
+    )
+    .with_live_arm(Arc::clone(&arm));
+    arm.arm("test-token", "test-token");
+
+    let entry = domain::Signal {
+        ea: "test".into(),
+        symbol: "EURUSD".into(),
+        kind: domain::SignalKind::EnterLong,
+        confidence: 0.9,
+        sl: None,
+        tp: None,
+        rationale: None,
+    };
+    let quote = tick(3_000, 1.1000);
+    orchestrator.process_tick(&quote, vec![entry]).await;
+    assert_eq!(orchestrator.positions().len(), 1);
+    orchestrator.pause();
+
+    let closed = orchestrator.flatten_all().await;
+    assert_eq!(closed, 1, "flatten must close the live position");
+    assert_eq!(orchestrator.positions().len(), 0);
+    assert!(orchestrator.is_paused());
+    let counters = orchestrator.counters().snapshot();
+    assert_eq!(counters.orders, 2);
+    assert_eq!(counters.fills, 2);
+
+    let _ = std::fs::remove_file(&db);
+}
+
 #[test]
 fn sample_strategies_load_and_emit_well_formed_signals() {
     use domain::SignalKind;

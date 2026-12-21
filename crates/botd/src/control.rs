@@ -207,7 +207,7 @@ impl ControlService for DaemonControlService {
     }
 
     async fn flatten_all(&self) -> Result<FlattenReport, ControlError> {
-        let closed = self.orchestrator.flatten_all();
+        let closed = self.orchestrator.flatten_all().await;
         self.orchestrator
             .audit_arm_event("flatten", "control-api", 0);
         Ok(FlattenReport {

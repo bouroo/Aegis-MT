@@ -64,6 +64,14 @@ async fn messages_roundtrip_through_postcard() {
             tp: Some(1.11),
             rationale: Some("ema cross".into()),
         }),
+        BridgeMessage::Signal(BridgeSignal {
+            symbol: "EURUSD".into(),
+            kind: BridgeSignalKind::Exit,
+            confidence: 0.8,
+            sl: None,
+            tp: None,
+            rationale: Some("exit".into()),
+        }),
         BridgeMessage::Heartbeat,
         BridgeMessage::Error(BridgeErrorPayload {
             code: "bad".into(),

@@ -109,16 +109,26 @@ impl Backend for ReplayBackend {
             volume: req.lots,
         };
         let mut positions = self.positions.lock().expect("positions poisoned");
-        let position = positions
-            .iter_mut()
-            .find(|p| p.symbol == req.symbol && p.side == req.side);
-        match position {
-            Some(p) => {
-                let total = p.volume + req.lots;
-                p.avg_price = (p.avg_price * p.volume + price * req.lots) / total;
-                p.volume = total;
+        if let Some(index) = positions
+            .iter()
+            .position(|p| p.symbol == req.symbol && p.side == req.side)
+        {
+            let position = &mut positions[index];
+            let total = position.volume + req.lots;
+            position.avg_price = (position.avg_price * position.volume + price * req.lots) / total;
+            position.volume = total;
+        } else if let Some(index) = positions
+            .iter()
+            .position(|p| p.symbol == req.symbol && p.side == req.side.opposite())
+        {
+            let remaining = positions[index].volume - req.lots;
+            if remaining <= f64::EPSILON {
+                positions.remove(index);
+            } else {
+                positions[index].volume = remaining;
             }
-            None => positions.push(Position {
+        } else {
+            positions.push(Position {
                 symbol: req.symbol.clone(),
                 side: req.side,
                 volume: req.lots,
@@ -126,7 +136,7 @@ impl Backend for ReplayBackend {
                 sl: req.sl,
                 tp: req.tp,
                 opened_at: Some(ts),
-            }),
+            });
         }
         Ok(FillReport {
             order,

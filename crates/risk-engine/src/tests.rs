@@ -129,6 +129,16 @@ fn close_is_allowed_while_paused() {
     assert_eq!(d, RiskDecision::Allow);
 }
 
+#[test]
+fn close_is_vetoed_by_the_kill_switch() {
+    let ctx = RiskContext {
+        locked: true,
+        ..RiskContext::default()
+    };
+    let d = evaluate_close(&ctx, "EURUSD", OrderSide::Sell, 1.0, &RiskConfig::default());
+    assert!(d.is_veto(), "a locked pipeline must veto closes, got {d:?}");
+}
+
 proptest! {
     /// Absolute-veto property: a locked or paused pipeline never dispatches,
     /// for any request, config, or context shape.

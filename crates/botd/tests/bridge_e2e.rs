@@ -93,6 +93,17 @@ fn signal() -> BridgeSignal {
     }
 }
 
+fn exit_signal() -> BridgeSignal {
+    BridgeSignal {
+        symbol: "EURUSD".into(),
+        kind: BridgeSignalKind::Exit,
+        confidence: 0.8,
+        sl: None,
+        tp: None,
+        rationale: Some("bridge exit".into()),
+    }
+}
+
 #[tokio::test]
 async fn bridge_tick_is_recorded_and_a_later_replay_uses_it() {
     let db = temp_db("record");
@@ -310,6 +321,50 @@ async fn live_bridge_order_round_trips_through_the_ea() {
             .unwrap()
             .is_empty()
     );
+
+    // An EA exit must close the live position through an opposing order and
+    // round-trip the terminal result, not just clear local state.
+    client
+        .send(&BridgeMessage::Signal(exit_signal()))
+        .await
+        .unwrap();
+    let close = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match client.recv().await.expect("bridge recv") {
+                BridgeMessage::OrderRequest(order) => break order,
+                BridgeMessage::Heartbeat => {}
+                other => panic!("unexpected bridge message: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("daemon did not send a close OrderRequest");
+    assert_eq!(close.side, BridgeSide::Sell);
+    assert!((close.volume - 1.0).abs() < f64::EPSILON);
+    client
+        .send(&BridgeMessage::OrderResult(BridgeOrderResult::new(
+            close.order_id,
+            BridgeOrderStatus::Filled,
+            1.0998,
+            1.0,
+            None,
+            1_700_000_002_700,
+        )))
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while daemon.orchestrator.counters().snapshot().fills < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "live close result was not applied"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let counters = daemon.orchestrator.counters().snapshot();
+    assert_eq!(counters.orders, 2);
+    assert_eq!(counters.fills, 2);
+    assert_eq!(daemon.orchestrator.positions().len(), 0);
 
     drop(client);
     server_task.abort();

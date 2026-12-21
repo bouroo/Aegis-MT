@@ -81,9 +81,11 @@ and the container.
   `AEGIS_BRIDGE_ENABLED=true`, both bridge keys, and `AEGIS_ARM_TOKEN`; connect
   the protocol-v2 `mq5/AegisBridge.mq5` EA and arm with
   `botctl arm-live --confirm <token>`. Until armed, live signals are vetoed as
-  `live_not_armed` and no order reaches MetaTrader. A live configuration
-  without a connected bridge fails closed. The MQ5 executor currently supports
-  market orders only; validate it on a demo account before live use.
+  `live_not_armed` and no order reaches MetaTrader. An EA exit or `flatten`
+  sends an opposing close order; closes may proceed while paused, but the
+  kill-switch and live-arm gates still apply. A live configuration without a
+  connected bridge fails closed. The MQ5 executor currently supports market
+  orders only; validate it on a demo account before live use.
 
 ## Overrides
 
