@@ -71,9 +71,15 @@ enum Command {
         /// Minimum confidence an order must carry.
         #[arg(long)]
         min_confidence: Option<f64>,
+        /// Maximum drawdown fraction (0..=1).
+        #[arg(long)]
+        max_drawdown_pct: Option<f64>,
         /// Maximum daily loss.
         #[arg(long)]
         max_daily_loss: Option<f64>,
+        /// Maximum orders per risk window.
+        #[arg(long)]
+        max_orders_per_window: Option<u32>,
     },
     /// Validate a strategy file.
     Validate {
@@ -189,14 +195,18 @@ async fn run(cli: &Cli) -> Result<()> {
             max_symbol_lots,
             max_total_lots,
             min_confidence,
+            max_drawdown_pct,
             max_daily_loss,
+            max_orders_per_window,
         } => {
             let patch = serde_json::json!({
                 "max_order_lots": max_order_lots,
                 "max_symbol_lots": max_symbol_lots,
                 "max_total_lots": max_total_lots,
                 "min_confidence": min_confidence,
+                "max_drawdown_pct": max_drawdown_pct,
                 "max_daily_loss": max_daily_loss,
+                "max_orders_per_window": max_orders_per_window,
             });
             let result = client.patch_risk(&patch).await?;
             output::emit(format, &result, |c| {

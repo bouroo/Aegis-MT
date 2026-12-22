@@ -6,6 +6,11 @@ import type { LogLine, StreamEvent } from "../types";
 const LEVELS = ["debug", "info", "warn", "error"];
 const MAX_LINES = 500;
 
+function formatTs(ts: number): string {
+  if (!ts || ts <= 0) return "--:--:--";
+  return new Date(ts).toISOString().slice(11, 19);
+}
+
 export function LogsPage() {
   const [level, setLevel] = useState("info");
   const [logs, setLogs] = useState<LogLine[]>([]);
@@ -34,64 +39,88 @@ export function LogsPage() {
   return (
     <>
       <section className="card">
-        <div className="row">
-          <h3>Daemon logs</h3>
-          <span className="spacer" />
-          <select value={level} onChange={(e) => setLevel(e.target.value)} aria-label="Minimum log level">
-            {LEVELS.map((name) => (
-              <option key={name} value={name}>
-                {name}+
-              </option>
-            ))}
-          </select>
-          <span className={`badge ${logsConnected ? "ok" : "bad"}`}>{logsConnected ? "live" : "offline"}</span>
+        <div className="card-head">
+          <h3>Daemon Logs</h3>
+          <div className="row">
+            <select value={level} onChange={(e) => setLevel(e.target.value)} aria-label="Minimum log level">
+              {LEVELS.map((name) => (
+                <option key={name} value={name}>
+                  {name}+
+                </option>
+              ))}
+            </select>
+            <button className="subtle" onClick={() => setLogs([])}>
+              Clear
+            </button>
+            <span className={`badge ${logsConnected ? "ok" : "bad"}`}>
+              <span className={`dot ${logsConnected ? "ok" : "bad"}`} />
+              {logsConnected ? "live" : "offline"}
+            </span>
+          </div>
         </div>
-        <div className="scroll">
-          {logs.length === 0 ? (
-            <div className="hint">No log lines yet.</div>
-          ) : (
-            logs.map((line, index) => (
+        {logs.length === 0 ? (
+          <div className="empty">Waiting for log lines on WebSocket /api/v1/logs…</div>
+        ) : (
+          <div className="scroll log-console">
+            {logs.map((line, index) => (
               <div className="log-line" key={`${line.ts}-${index}`}>
-                <span className={`lvl ${line.level}`}>{line.level}</span>{" "}
-                <span className="hint">{line.target}</span> {line.message}
+                <span className="log-time">{formatTs(line.ts)}</span>
+                <span className={`lvl ${line.level}`}>{line.level}</span>
+                <span style={{ color: "var(--muted)", overflow: "hidden", textOverflow: "ellipsis" }}>
+                  {line.target}
+                </span>
+                <span>{line.message}</span>
               </div>
-            ))
-          )}
-        </div>
+            ))}
+          </div>
+        )}
       </section>
 
       <section className="card">
-        <div className="row">
-          <h3>Pipeline events</h3>
-          <span className="spacer" />
-          <span className={`badge ${eventsConnected ? "ok" : "bad"}`}>
-            {eventsConnected ? "live" : "offline"}
-          </span>
+        <div className="card-head">
+          <h3>Pipeline & Control Events</h3>
+          <div className="row">
+            <button className="subtle" onClick={() => setEvents([])}>
+              Clear
+            </button>
+            <span className={`badge ${eventsConnected ? "ok" : "bad"}`}>
+              <span className={`dot ${eventsConnected ? "ok" : "bad"}`} />
+              {eventsConnected ? "live" : "offline"}
+            </span>
+          </div>
         </div>
-        <div className="scroll">
-          {events.length === 0 ? (
-            <div className="hint">No events yet.</div>
-          ) : (
+        {events.length === 0 ? (
+          <div className="empty">Waiting for live events on WebSocket /api/v1/events…</div>
+        ) : (
+          <div className="scroll">
             <table>
               <thead>
                 <tr>
-                  <th>Stage</th>
-                  <th>Trace id</th>
+                  <th style={{ width: 90 }}>Time</th>
+                  <th style={{ width: 140 }}>Stage</th>
+                  <th style={{ width: 220 }}>Trace ID</th>
                   <th>Payload</th>
                 </tr>
               </thead>
               <tbody>
                 {events.map((event, index) => (
                   <tr key={`${event.trace_id}-${index}`}>
-                    <td>{event.stage}</td>
-                    <td className="mono">{event.trace_id}</td>
-                    <td className="mono">{event.payload_json}</td>
+                    <td className="mono" style={{ color: "var(--muted)" }}>
+                      {formatTs(event.ts)}
+                    </td>
+                    <td>
+                      <span className="badge info">{event.stage}</span>
+                    </td>
+                    <td className="mono" style={{ color: "var(--muted)" }}>
+                      {event.trace_id}
+                    </td>
+                    <td className="mono json-cell">{event.payload_json}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
-          )}
-        </div>
+          </div>
+        )}
       </section>
     </>
   );

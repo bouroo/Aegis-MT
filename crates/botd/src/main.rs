@@ -2,7 +2,6 @@
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -57,6 +56,7 @@ async fn main() -> anyhow::Result<()> {
     if args.replay {
         let ticks = daemon.run_replay(args.max_ticks).await;
         let counters = daemon.orchestrator.counters().snapshot();
+        daemon.audit.flush()?;
         tracing::info!(
             ticks,
             signals = counters.signals,
@@ -91,15 +91,17 @@ async fn main() -> anyhow::Result<()> {
     let grpc = tokio::spawn(control_api::serve_grpc(
         grpc_addr,
         Arc::clone(&service),
+        token.clone(),
         shutdown_signal(),
     ));
 
-    tokio::select! {
-        result = rest => result??,
-        result = grpc => result??,
-        result = bridge => result??,
-    }
-    Ok(())
+    let outcome = tokio::select! {
+        result = rest => result.map_err(anyhow::Error::from).and_then(|r| r.map_err(anyhow::Error::from)),
+        result = grpc => result.map_err(anyhow::Error::from).and_then(|r| r.map_err(anyhow::Error::from)),
+        result = bridge => result.map_err(anyhow::Error::from).and_then(|r| r),
+    };
+    let _ = daemon.audit.flush();
+    outcome
 }
 
 /// Probes the daemon's public `/healthz` endpoint with a raw HTTP/1.1 GET.
@@ -175,10 +177,4 @@ async fn shutdown_signal() {
         () = terminate => {},
     }
     tracing::info!("shutting down");
-}
-
-/// Keeps the `Path` import meaningful for readers of this file.
-#[allow(dead_code)]
-fn _uses_path(p: &Path) -> bool {
-    p.exists()
 }

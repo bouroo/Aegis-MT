@@ -160,7 +160,7 @@ impl ControlService for DaemonControlService {
             },
             paused: self.orchestrator.is_paused(),
             locked: self.orchestrator.is_locked(),
-            equity: 100_000.0,
+            equity: self.orchestrator.risk_context().equity,
             tick_count: counters.ticks,
             signal_count: counters.signals,
             order_count: counters.orders,
@@ -189,6 +189,7 @@ impl ControlService for DaemonControlService {
     async fn pause(&self) -> Result<PausedSnapshot, ControlError> {
         self.orchestrator.pause();
         self.orchestrator.audit_arm_event("pause", "control-api", 0);
+        self.emit_control_event("pause", &serde_json::json!({ "paused": true }));
         Ok(PausedSnapshot {
             paused: true,
             detail: "pipeline paused; existing positions keep their stops".to_string(),
@@ -199,6 +200,10 @@ impl ControlService for DaemonControlService {
         self.orchestrator.resume();
         self.orchestrator
             .audit_arm_event("resume", "control-api", 0);
+        self.emit_control_event(
+            "resume",
+            &serde_json::json!({ "paused": false, "locked": false }),
+        );
         Ok(ResumedSnapshot {
             paused: false,
             locked: false,
@@ -210,6 +215,7 @@ impl ControlService for DaemonControlService {
         let closed = self.orchestrator.flatten_all().await;
         self.orchestrator
             .audit_arm_event("flatten", "control-api", 0);
+        self.emit_control_event("flatten", &serde_json::json!({ "closed": closed }));
         Ok(FlattenReport {
             closed,
             detail: format!("flattened {closed} positions and paused the pipeline"),
@@ -221,6 +227,7 @@ impl ControlService for DaemonControlService {
     }
 
     async fn patch_risk_config(&self, patch: RiskConfigPatch) -> Result<String, ControlError> {
+        validate_risk_patch(&patch)?;
         self.orchestrator.patch_risk(&crate::control::RiskPatch {
             min_confidence: patch.min_confidence,
             max_order_lots: patch.max_order_lots,
@@ -232,6 +239,7 @@ impl ControlService for DaemonControlService {
         });
         self.orchestrator
             .audit_arm_event("patch_risk_config", "control-api", 0);
+        self.emit_control_event("patch_risk_config", &serde_json::json!({ "updated": true }));
         Ok(self.config_json())
     }
 
@@ -260,9 +268,57 @@ impl ControlService for DaemonControlService {
                 "no recorded ticks available for the backtest".to_string(),
             ));
         }
-        Err(ControlError::NotPermitted(
-            "backtests run in the replay harness, not through the live daemon".to_string(),
-        ))
+
+        let script = js_ea_runtime::loader::load_script(path)
+            .map_err(|e| ControlError::Invalid(format!("cannot load strategy: {e}")))?;
+        let name = path.file_stem().map_or_else(
+            || "backtest".to_string(),
+            |s| s.to_string_lossy().to_string(),
+        );
+        let runtime = js_ea_runtime::runtime::EaRuntime::new(
+            &name,
+            &script.javascript,
+            js_ea_runtime::runtime::RuntimeLimits::default(),
+        )
+        .map_err(|e| ControlError::Invalid(format!("cannot initialize strategy: {e}")))?;
+
+        let tick_count = ticks.len();
+        let backend = std::sync::Arc::new(mt5_gateway::ReplayBackend::new(ticks));
+        let temp_db = std::env::temp_dir().join(format!(
+            "aegis-backtest-{}-{}.db",
+            std::process::id(),
+            domain::TraceId::new()
+        ));
+        let _cleanup = TempDbGuard(temp_db.clone());
+        let audit =
+            AuditStore::open(&temp_db).map_err(|e| ControlError::Internal(e.to_string()))?;
+        let orchestrator = Orchestrator::new(
+            std::sync::Arc::clone(&backend) as std::sync::Arc<dyn mt5_gateway::backend::Backend>,
+            audit,
+            self.orchestrator.risk_config(),
+        );
+
+        while let Ok(Some(tick)) = mt5_gateway::backend::Backend::next_tick(backend.as_ref()).await
+        {
+            let mut signals = Vec::new();
+            if let Ok(events) = runtime.call_on_tick(&tick) {
+                for event in events {
+                    if let js_ea_runtime::host::HostEvent::Signal(signal) = event {
+                        signals.push(signal);
+                    }
+                }
+            }
+            orchestrator.process_tick(&tick, signals).await;
+        }
+
+        let counters = orchestrator.counters().snapshot();
+        Ok(BacktestReport {
+            signals: counters.signals,
+            orders: counters.orders,
+            fills: counters.fills,
+            vetoes: counters.vetoes,
+            detail: format!("replayed {tick_count} ticks in isolated backtest harness"),
+        })
     }
 
     async fn validate_strategy(
@@ -313,6 +369,19 @@ impl ControlService for DaemonControlService {
             "control-api",
             outcome.ttl_ms,
         );
+        self.emit_control_event(
+            match outcome.state {
+                ArmState::Armed => "arm",
+                ArmState::Disarmed => "arm_rejected",
+            },
+            &serde_json::json!({
+                "arm_state": match outcome.state {
+                    ArmState::Armed => "armed",
+                    ArmState::Disarmed => "disarmed",
+                },
+                "ttl_ms": outcome.ttl_ms,
+            }),
+        );
         if outcome.state == ArmState::Disarmed {
             return Err(ControlError::NotPermitted(outcome.detail));
         }
@@ -327,6 +396,7 @@ impl ControlService for DaemonControlService {
         let outcome = self.arm.disarm();
         self.orchestrator
             .audit_arm_event("disarm", "control-api", 0);
+        self.emit_control_event("disarm", &serde_json::json!({ "arm_state": "disarmed" }));
         Ok(ArmReport {
             arm_state: ArmStateSnapshot::Disarmed,
             ttl_ms: 0,
@@ -380,6 +450,70 @@ impl DaemonControlService {
     /// The name of the backend in use.
     fn orchestrator_backend_name(&self) -> String {
         self.orchestrator.backend_name().to_string()
+    }
+
+    fn emit_control_event(&self, stage: &str, payload: &serde_json::Value) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        self.publish_event(StreamEvent {
+            stage: stage.to_string(),
+            trace_id: domain::TraceId::new().to_string(),
+            ts,
+            payload_json: payload.to_string(),
+        });
+    }
+}
+
+/// Validates a risk-config patch before mutating live limits.
+fn validate_risk_patch(patch: &RiskConfigPatch) -> Result<(), ControlError> {
+    if let Some(v) = patch.min_confidence {
+        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+            return Err(ControlError::Invalid(
+                "min_confidence must be finite and between 0 and 1".to_string(),
+            ));
+        }
+    }
+    for (name, value) in [
+        ("max_order_lots", patch.max_order_lots),
+        ("max_symbol_lots", patch.max_symbol_lots),
+        ("max_total_lots", patch.max_total_lots),
+        ("max_daily_loss", patch.max_daily_loss),
+    ] {
+        if let Some(v) = value {
+            if !v.is_finite() || v <= 0.0 {
+                return Err(ControlError::Invalid(format!(
+                    "{name} must be finite and positive"
+                )));
+            }
+        }
+    }
+    if let Some(v) = patch.max_drawdown_pct {
+        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+            return Err(ControlError::Invalid(
+                "max_drawdown_pct must be finite and between 0 and 1".to_string(),
+            ));
+        }
+    }
+    if let Some(v) = patch.max_orders_per_window {
+        if v == 0 {
+            return Err(ControlError::Invalid(
+                "max_orders_per_window must be positive".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Removes an isolated backtest SQLite file (and WAL sidecars) on drop.
+struct TempDbGuard(std::path::PathBuf);
+
+impl Drop for TempDbGuard {
+    fn drop(&mut self) {
+        let base = self.0.to_string_lossy();
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(format!("{base}-wal"));
+        let _ = std::fs::remove_file(format!("{base}-shm"));
     }
 }
 

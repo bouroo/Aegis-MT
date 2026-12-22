@@ -102,6 +102,7 @@ export interface ConfigView {
     models_dir: string;
     llm_enabled: boolean;
     llm_provider: string | null;
+    llm_provider_config?: string;
     model_loaded: boolean;
     scoring: { ea_weight: number; model_weight: number; llm_weight: number };
   };

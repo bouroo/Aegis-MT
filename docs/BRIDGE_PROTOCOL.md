@@ -169,7 +169,9 @@ The daemon handles, from an authenticated peer:
   through the arbiter, risk engine, and dispatch. Attributed to the
   authenticated `client_id`. Dropped, not dispatched, if no quote is known.
 - `Heartbeat` — accepted; liveness is the MAC-verified frame itself. The
-  daemon sends its own `Heartbeat` after 5 seconds of idle.
+  daemon sends its own `Heartbeat` after 5 seconds of idle and drops peers that
+  produce no valid inbound frame for 30 seconds (the EA likewise reconnects if
+  silent for 3× its heartbeat interval).
 - `Error` — logged.
 - `OrderResult` — correlated by order id with a pending live order; a filled
   result becomes a `Fill`, while a rejection is surfaced to the orchestrator.
