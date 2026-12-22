@@ -72,8 +72,9 @@ scripts/             e2e_smoke.sh and ONNX model generator
 
 ## Build & Test
 
-Requires a stable Rust toolchain, `protoc` (for gRPC codegen), and Node.js 22
-(when rebuilding the embedded WebUI).
+Requires a stable Rust toolchain, `protoc` (for gRPC codegen), Node.js 22
+(when rebuilding the embedded WebUI), and on Linux `libxkbcommon-dev` and
+`libxkbcommon-x11-dev` (for the GPUI X11/Wayland desktop client).
 
 ```sh
 cargo fmt --all --check
@@ -329,11 +330,28 @@ probes. Put a TLS reverse proxy or WireGuard in front for remote access. See
 
 ## Desktop Client (M5)
 
-`aegis-desktop` is the GPUI client. Run in-process (dry-run daemon) or connect
-remotely via `--connect`:
+`aegis-desktop` is the native cross-platform GPUI client (Linux X11/Wayland,
+macOS, and Windows). It runs on a dedicated Tokio background runtime with 2 s
+auto-refresh, a live vector mid-price area chart, decision-trace provenance
+pills, a masked live-arm token input (typing and `Ctrl`/`Cmd+V` paste),
+interactive risk-limit steppers, and an effective runtime configuration view.
+
+![Aegis-MT Desktop Client Status](docs/screenshots/desktop-status.png)
+
+| Price Chart | Decision Traces | Controls & Risk Limits |
+| --- | --- | --- |
+| ![Price chart](docs/screenshots/desktop-chart.png) | ![Decision traces](docs/screenshots/desktop-traces.png) | ![Controls and risk limits](docs/screenshots/desktop-controls.png) |
+
+Run in-process (dry-run daemon) or connect remotely via `--connect`:
 
 ```sh
+# Linux build dependency (Ubuntu/Debian)
+sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev
+
+# In-process dry-run mode
 cargo run -p gpui-app --bin aegis-desktop -- --config aegis.toml
+
+# Remote mode against a running botd daemon
 AEGIS_API_TOKEN="$AEGIS_API_TOKEN" cargo run -p gpui-app --bin aegis-desktop -- \
   --connect http://127.0.0.1:8080
 ```
