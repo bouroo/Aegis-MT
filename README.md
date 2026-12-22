@@ -5,63 +5,124 @@ sandboxed JavaScript/TypeScript strategies, gates every order through a
 deterministic risk engine, and records every decision in an auditable SQLite
 trail.
 
-**Milestones 1 through 5 are complete. This is the current beta release (v0.1.0-beta.3).** The daemon is headless and fully testable. Dry-run and replay remain the defaults. Live trading is an explicit opt-in: it requires `mode = "live"`, an enabled authenticated MT5 bridge peer, and an operator arming with a bounded TTL. Approved orders cross that bridge as `OrderRequest` frames; the MQ5 EA executes market orders and returns an `OrderResult`. A disarmed daemon fails closed and never sends a live order.
+![Aegis-MT WebUI Dashboard](docs/screenshots/webui-dashboard.png)
 
-## Layout
+**Current pre-release: `v0.1.0-beta.3`.** Milestones 1 through 5 are complete
+and production-hardened across control-plane auth, event streaming, isolated
+backtests, config validation, SQLite durability, bridge liveness, and the
+embedded WebUI. Dry-run and replay remain the defaults. Live trading is an
+explicit opt-in: it requires `mode = "live"`, an enabled authenticated MT5
+bridge peer, and an operator arming with a bounded TTL. A disarmed daemon
+fails closed and never sends a live order.
 
-```
+> **Live-trading notice:** Automated tests cover the full wire protocol,
+> round-trip execution, and fail-closed gates. Before running against a real
+> funded account, complete the broker/demo-terminal validation checklist in
+> [docs/BRIDGE_PROTOCOL.md](docs/BRIDGE_PROTOCOL.md).
+
+## Key Capabilities
+
+- **Sandboxed TypeScript/JavaScript EAs** — QuickJS runtime with swc
+  transpilation, strict CPU (250 ms) and memory (16 MiB) quotas, hot reload,
+  and zero filesystem, network, or timer access.
+- **Deterministic Risk Engine** — pure, property-tested pre-trade gate whose
+  vetoes (`kill_switch`, `paused`, `spread`, `order_rate`, `daily_loss`,
+  `max_drawdown`, `invalid_lots`, lot caps) cannot be overridden.
+- **Unified Authenticated Control Plane** — REST, WebSocket, and gRPC serve
+  the same `ControlService` command set behind constant-time bearer-token
+  authentication (`AEGIS_API_TOKEN`).
+- **Authenticated MT5 Bridge (v2)** — outbound MQL5 EA (`mq5/AegisBridge.mq5`)
+  with HMAC-SHA256 challenge-response, per-frame MACs, 30 s peer idle eviction,
+  3× heartbeat reconnect, and automatic `OrderSend` filling-mode detection.
+- **Isolated Replay Backtests** — validate strategies and run deterministic
+  replays over recorded ticks via REST, gRPC, `botctl`, or the WebUI without
+  mutating live daemon positions or counters.
+- **Decision Models & Advisory LLM Router** — optional ONNX regime/setup
+  scoring (`models/`) and budgeted, circuit-broken Ollama/OpenAI advisory
+  context with full scoring provenance persisted in SQLite.
+- **Embedded Dark WebUI & GPUI Desktop Client** — React + Vite + TypeScript
+  UI compiled into `botd` at `/ui/` (live area chart, controls, risk config,
+  backtest runner, audit viewer, logs/events), plus native `aegis-desktop`.
+- **Distroless Self-Hosted Container** — nonroot UID/GID `65532` OCI image
+  with shell-free `botd --healthcheck` and persistent `/data` SQLite volume.
+
+## Repository Layout
+
+```text
 crates/
-  domain/          shared types (Tick, Bar, Signal, OrderRequest, RiskDecision, ...)
-  risk-engine/     pure `evaluate(ctx, req, config) -> RiskDecision`
-  mt5-gateway/     Backend trait, DryRun/Replay/Live backends, frame codec, HMAC
-  js-ea-runtime/   QuickJS sandbox, swc TypeScript transpile, quotas, hot reload
-  control-api/     proto/ + ControlService + gRPC and REST/WS adapters
-  botd/            orchestrator, config, audit store, arm state, binaries
-  botctl/          the command-line client
-mq5/AegisBridge.mq5               the M2 MT5 bridge client (outbound dial)
-webui/                            the M4 React + Vite + TypeScript UI (dist embedded)
-crates/gpui-app/                  the M5 GPUI desktop client (aegis-desktop)
-models/                           the M3 ONNX decision models and manifest
-strategies/samples/               sample strategies (EMA cross, RSI reversion, Bollinger breakout, momentum)
-Containerfile                     self-hosted OCI image for the daemon
-compose.yaml                      self-hosted single-service Compose stack
-docs/ARCHITECTURE.md               the pipeline, stage by stage
-docs/DEPLOYMENT.md                 self-hosted container deployment notes
-docs/BRIDGE_PROTOCOL.md            the M2 MT5 bridge contract
+  domain/            shared types (Tick, Bar, Signal, OrderRequest, RiskDecision, ...)
+  risk-engine/       pure evaluate(ctx, req, config, quote) -> RiskDecision
+  mt5-gateway/       Backend trait, DryRun/Replay/Live backends, frame codec, HMAC
+  js-ea-runtime/     QuickJS sandbox, swc TypeScript transpile, quotas, hot reload
+  control-api/       proto/ + ControlService + authenticated gRPC and REST/WS adapters
+  decision-models/   ONNX Runtime feature pipeline, regime classifier, setup scorer
+  llm-router/        Ollama/OpenAI advisory client with budget and circuit breaker
+  botd/              orchestrator, config, SQLite audit store, arm gate, bridge, daemon
+  botctl/            command-line client
+  gpui-app/          M5 GPUI desktop client (aegis-desktop)
+mq5/AegisBridge.mq5  M2 MT5 bridge client (outbound SocketConnect, protocol v2)
+webui/               M4 React + Vite + TypeScript UI (dist embedded via rust-embed)
+models/              M3 ONNX decision models and manifest
+strategies/samples/  sample strategies (EMA cross, RSI, Bollinger, momentum)
+docs/                architecture, bridge protocol, deployment guide, screenshots
+Containerfile        distroless nonroot OCI image for botd + botctl
+compose.yaml         self-hosted single-service Compose stack
+scripts/             e2e_smoke.sh and ONNX model generator
 ```
 
-## Build and test
+## Build & Test
 
-Requires a stable Rust toolchain and `protoc` (for the gRPC service).
+Requires a stable Rust toolchain, `protoc` (for gRPC codegen), and Node.js 22
+(when rebuilding the embedded WebUI).
 
 ```sh
-cargo build --workspace
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
-The end-to-end smoke test starts the daemon and drives it with the CLI:
+Rebuild and verify the embedded WebUI after editing `webui/src`:
+
+```sh
+cd webui
+npm ci
+npm run build   # tsc --noEmit && vite build into webui/dist
+```
+
+Run the end-to-end daemon + CLI + bridge listener smoke test:
 
 ```sh
 ./scripts/e2e_smoke.sh
 ```
 
-## Running the daemon
+CI runs `build` and `test` on Ubuntu, macOS, and Windows, plus `lint`
+(`rustfmt` + `clippy -D warnings`) and `webui` (`npm ci && npm run build`).
+
+## Running the Daemon
 
 ```sh
-export AEGIS_API_TOKEN=your-token
+export AEGIS_API_TOKEN=$(openssl rand -hex 32)
 cargo run -p botd -- --config aegis.toml
 ```
 
-The daemon serves the same command set over three transports:
+The daemon serves the same authenticated command surface across three
+transports:
 
-- gRPC on `127.0.0.1:8081`
-- REST + WebSocket on `127.0.0.1:8080`
+- **REST + WebSocket + WebUI:** `http://127.0.0.1:8080` (UI at `/ui/`)
+- **gRPC:** `127.0.0.1:8081` (`authorization: Bearer <AEGIS_API_TOKEN>`)
+- **MT5 Bridge (optional):** `127.0.0.1:8090` when `[bridge].enabled = true`
+
+`GET /healthz` is intentionally public for supervisors and container
+healthchecks. Every `/api/v1/*` route, WebSocket stream, and gRPC RPC requires
+`AEGIS_API_TOKEN`.
 
 ```sh
 botctl --url http://127.0.0.1:8080 --token "$AEGIS_API_TOKEN" status
 botctl --url http://127.0.0.1:8080 --token "$AEGIS_API_TOKEN" status --json
+botctl --url http://127.0.0.1:8080 --token "$AEGIS_API_TOKEN" risk \
+  --max-order-lots 1.0 --max-drawdown-pct 0.15 --max-orders-per-window 20
+botctl --url http://127.0.0.1:8080 --token "$AEGIS_API_TOKEN" backtest \
+  --strategy strategies/samples/ema_cross.ts --symbol EURUSD --seed 42
 ```
 
 ### Configuration
@@ -89,17 +150,48 @@ enabled = false
 bind = "127.0.0.1:8090"
 ```
 
-Secrets are environment-only: `AEGIS_API_TOKEN` (API bearer token),
-`AEGIS_ARM_TOKEN` (live-arming confirmation), and the bridge's
-`AEGIS_BRIDGE_SESSION_KEY` / `AEGIS_BRIDGE_FRAME_KEY` (32-byte HMAC keys,
-64 hex chars each). Every setting also has an
-environment override in the form `AEGIS__section__key`, for example
-`AEGIS__risk__max_order_lots=2.5`.
+Secrets are environment-only: `AEGIS_API_TOKEN` (control API bearer token),
+`AEGIS_ARM_TOKEN` (live-arming confirmation), `AEGIS_LLM_API_KEY` (OpenAI
+provider), and `AEGIS_BRIDGE_SESSION_KEY` / `AEGIS_BRIDGE_FRAME_KEY` (32-byte
+HMAC keys, 64 hex chars each). Leading/trailing whitespace is trimmed and
+empty/whitespace-only tokens are rejected.
 
-## Writing a strategy
+Every setting accepts an environment override of the form
+`AEGIS__section__key`, for example `AEGIS__risk__max_order_lots=2.5` or
+`AEGIS__risk__max_orders_per_window=20`. Startup validation rejects non-finite
+numbers, out-of-range limits, and malformed socket bind addresses.
 
-A strategy is a TypeScript file. The sandbox exposes exactly three host
-functions and nothing else — no filesystem, no network, no timers.
+## WebUI (M4)
+
+`botd` embeds the built React/Vite UI and serves it at `/ui/`. Static assets
+are public; every API call and WebSocket stream is bearer-token guarded.
+Open `http://127.0.0.1:8080/ui/`, enter `AEGIS_API_TOKEN`, and press Enter.
+
+- **Dashboard:** live equity (from `RiskContext`), throughput KPIs, real-time
+  `lightweight-charts` mid-price area chart with bid/ask/spread header and
+  symbol selector, pause/resume/flatten/arm controls, open positions, loaded
+  strategies, and arbiter scoring weight breakdown.
+- **Configuration:** runtime mode/arm/bridge/ONNX/LLM status and live risk
+  limit editor (validated server-side and audited).
+- **Backtest:** validate strategies and run isolated deterministic replays over
+  recorded ticks without mutating live daemon state.
+- **Audit trail:** filterable SQLite viewer across all 8 audit tables with UTC
+  timestamps, colored table badges, and trace ID search.
+- **Logs & events:** real-time daemon logs and structured pipeline/control
+  event streams over WebSocket.
+
+| Configuration & Risk Limits | Isolated Replay Backtest |
+| --- | --- |
+| ![WebUI Configuration](docs/screenshots/webui-config.png) | ![WebUI Backtest](docs/screenshots/webui-backtest.png) |
+
+| SQLite Audit Trail | Live Logs & Pipeline Events |
+| --- | --- |
+| ![WebUI Audit Trail](docs/screenshots/webui-audit.png) | ![WebUI Logs & Events](docs/screenshots/webui-logs.png) |
+
+## Writing a Strategy
+
+A strategy is a TypeScript file. The sandbox exposes three host functions and
+nothing else — no filesystem, no network, no timers.
 
 ```ts
 aegis.subscribe(["EURUSD"]);
@@ -116,13 +208,9 @@ function onTick(tick: Tick): void {
 }
 ```
 
-`console.log` is aliased onto `aegis.log`. A strategy that exceeds its CPU
-quota (250 ms per call) or its memory quota (16 MiB) is aborted and the call is
-dropped; the daemon keeps running.
-
-Strategies emit **signals**, never orders. The arbiter gates them on
-confidence and removes duplicates, the risk engine has the final say, and only
-the orchestrator creates an order request.
+`console.log` aliases onto `aegis.log`. Strategies emit **signals**, never
+orders; the arbiter gates them on confidence and removes duplicates, the risk
+engine has final say, and only the orchestrator constructs an `OrderRequest`.
 
 ### Sample strategies
 
@@ -136,33 +224,30 @@ the orchestrator creates an order request.
 | `bollinger_breakout.ts` | 20-period, 2σ Bollinger breakout with middle-band reversion exit |
 | `momentum_breakout.ts` | 30-tick high/low breakout with a minimum percentage move |
 
-All samples use the `EURUSD`/`GBPUSD` symbols named at the top of the file;
-change the `SYMBOL` constant and the `aegis.subscribe` call to run them on
-another symbol.
+## The Risk Engine
 
-## The risk engine
-
-The engine is a pure function — no I/O, no clock, no async — so it can be
-property-tested. Its vetoes are absolute: no client, configuration, or model
-can override one. The core checks are:
+The engine is a pure function — no I/O, no clock, no async — property-tested
+with `proptest`. Its vetoes are absolute:
 
 | Check | Rule name |
 | --- | --- |
 | Kill-switch engaged | `kill_switch` |
 | Pipeline paused | `paused` |
-| Spread above the per-symbol limit | `spread` |
-| Order rate above the window limit | `order_rate` |
-| Daily loss at the cap | `daily_loss` |
-| Drawdown above the high-water mark | `max_drawdown` |
+| Spread above per-symbol limit | `spread` |
+| Order rate above window limit | `order_rate` |
+| Daily loss at cap | `daily_loss` |
+| Drawdown above high-water mark | `max_drawdown` |
 | Invalid lot size | `invalid_lots` |
 | Per-symbol or account-wide lot limit | `max_symbol_lots`, `max_total_lots` |
 
-An order that fits but exceeds a ceiling is *reduced*, not vetoed.
+An order that fits but exceeds a ceiling is *reduced*, not vetoed. Close orders
+use `evaluate_close`, allowing exposure reduction while paused while keeping
+the kill-switch and live-arm gates enforced.
 
-## MT5 bridge (M2)
+## MT5 Bridge & Live Trading
 
-MQL5 supports outbound `SocketConnect` only, so `botd` listens and the MQ5 EA
-dials out. Enable the listener in `aegis.toml`:
+MQL5 supports outbound `SocketConnect` only, so `botd` listens and
+`mq5/AegisBridge.mq5` dials out:
 
 ```toml
 [bridge]
@@ -170,133 +255,82 @@ enabled = true
 bind = "127.0.0.1:8090"
 ```
 
-Export the two keys, then attach `mq5/AegisBridge.mq5` to a demo chart with the
-same keys as inputs:
-
 ```sh
 export AEGIS_BRIDGE_SESSION_KEY=$(openssl rand -hex 32)
 export AEGIS_BRIDGE_FRAME_KEY=$(openssl rand -hex 32)
 ```
 
-The EA sends ticks (recorded into `ticks` for later replay) and candidate
-signals (gated by the arbiter and risk engine like any EA signal). In live mode
-the daemon also sends approved `OrderRequest` frames over the same authenticated
-connection; the EA executes market orders with MQL5 `OrderSend` and returns an
-`OrderResult`. The bridge provides authentication and integrity via HMAC-SHA256,
-not confidentiality; run it over WireGuard/stunnel, since `SocketConnect` is raw
-TCP without TLS. See `docs/BRIDGE_PROTOCOL.md` for the v2 wire format and
-validation checklist.
+Live trading requires all three gates simultaneously:
 
-## Live trading
+1. `mode = "live"` in configuration,
+2. `[bridge].enabled = true` with an authenticated protocol-v2 MQ5 EA attached,
+3. operator arming via `botctl arm-live --confirm <AEGIS_ARM_TOKEN>` (bounded TTL, cleared on restart).
 
-Live trading requires all of the following:
+While disarmed, live signals are vetoed with `live_not_armed` and no order
+leaves the daemon. An EA `exit` signal or `flatten` sends an opposing market
+close order. The daemon drops silent/half-open peers after 30 s so a
+reconnecting EA is never blocked; the EA detects dead links after 3× its
+heartbeat interval and auto-detects the broker's `OrderSend` filling mode
+(`FOK`/`IOC`/`RETURN`).
 
-1. the configuration says `mode = "live"`,
-2. `[bridge].enabled = true` and an authenticated MQ5 EA is connected, **and**
-3. an operator arms the daemon with `botctl arm-live --confirm <token>`, valid
-   for a bounded TTL.
+> The bridge provides HMAC-SHA256 authentication and integrity, **not**
+> confidentiality. Always tunnel port `8090` over WireGuard or stunnel. See
+> [docs/BRIDGE_PROTOCOL.md](docs/BRIDGE_PROTOCOL.md) for the wire contract.
 
-Either gate alone is not enough, a restart clears the arming, and every arm,
-disarm, pause, and flatten is audited. While disarmed, live signals are vetoed
-with `live_not_armed` and no order leaves the daemon. Once armed, the arbiter
-and risk engine still run; only their approved `OrderRequest` frames are sent to
-the EA. An EA `exit` signal closes the tracked position with an opposing market
-order, and `flatten` sends one opposing market order per tracked position. Close
-orders use `evaluate_close`, so they remain permitted while the pipeline is
-paused, while kill-switch vetoes and the live-arm gate still apply. If a close
-cannot be dispatched, the position stays visible and `flatten` does not report
-it as closed. A live configuration with no bridge peer fails closed rather than
-falling back to the simulator.
+## The Audit Trail
 
-## The audit trail
-
-Every stage writes to SQLite (`data/aegis.db` by default) under one `TraceId`:
+Every stage writes to SQLite (`data/aegis.db`, WAL mode, `busy_timeout = 5000ms`)
+under one `TraceId`. Tick reads tie-break deterministically (`ORDER BY ts ASC, id ASC`),
+and operator control/arm actions record wall-clock UTC timestamps.
 
 | Table | Contents |
 | --- | --- |
-| `arm_events` | arm, disarm, pause, resume, flatten |
-| `signals` | every signal that passed the arbiter |
-| `risk_decisions` | every risk verdict, including vetoes |
+| `arm_events` | arm, arm_rejected, disarm, pause, resume, flatten, patch_risk_config |
+| `signals` | signals with scoring provenance and effective confidence |
+| `risk_decisions` | every risk verdict, including vetoes and reductions |
 | `orders` | every dispatched order |
 | `fills` | every execution |
-| `ticks` | the recorded tick series, the replay source |
+| `ticks` | recorded tick series (replay and backtest source) |
 | `events` | per-stage pipeline events |
+| `advisories` | LLM advisory responses |
 
 ```sh
 botctl audit --table signals --limit 10
 botctl audit --trace-id 01J...
 ```
 
-## Self-hosted deployment
+## Decision Models & LLM Router (M3)
 
-Build and run the daemon with Podman or Docker:
+Set `[decision].enabled = true` to score signals with the committed ONNX models
+in `models/` (`regime_v1.onnx`, `setup_v1.onnx`, manifest `1.0.0`) over each
+symbol's last 40 ticks. Regenerate with
+`python3 scripts/generate_onnx_models.py` (requires `onnx` and `numpy`).
+
+Set `[llm].enabled = true` with `provider = "ollama"` or `"openai"`
+(`base_url`, `model`, and `AEGIS_LLM_API_KEY` for OpenAI). Calls are strictly
+schema-validated as advisory JSON and bounded by timeout, lifetime budget, and
+circuit breaker. The arbiter combines EA, model, and advisory confidence using
+renormalized `[scoring]` weights.
+
+## Self-Hosted Deployment
 
 ```sh
 cp .env.example .env
-# edit .env: at minimum set AEGIS_API_TOKEN (and bridge keys when enabled)
+# edit .env: set AEGIS_API_TOKEN (and bridge/arm keys when enabling live mode)
 docker compose up --build -d
 curl -fsS http://127.0.0.1:8080/healthz
 ```
 
-The image runs `botd` as the distroless nonroot user (UID/GID `65532`), stores
-the audit SQLite database in the `/data` volume, embeds the WebUI, and exposes
-REST/WS (`8080`), gRPC (`8081`), and the bridge port (`8090`) on localhost by
-default. The final image has no shell, `curl`, or `tini`; Docker/Compose
-healthchecks use `/app/botd --healthcheck`, and botd handles SIGTERM itself as
-PID 1. Set `AEGIS_BIND_ADDR`, `AEGIS_GRPC_BIND_ADDR`, or
-`AEGIS_BRIDGE_BIND_ADDR` to change host exposure; put a TLS reverse proxy or
-WireGuard in front for remote access. `AEGIS__*` overrides in compose configure
-the mode, strategy, decision models, and bridge inside the container.
+The distroless image runs `botd` as UID/GID `65532` (no shell, `curl`, or
+`tini`), handles SIGTERM as PID 1, stores SQLite state in `/data`, embeds the
+WebUI, and uses `/app/botd --config /app/aegis.toml --healthcheck` for health
+probes. Put a TLS reverse proxy or WireGuard in front for remote access. See
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
-See `docs/DEPLOYMENT.md` for build details, secrets, backups, and bridge tunnel
-notes.
+## Desktop Client (M5)
 
-## WebUI (M4)
-
-`botd` embeds the built React/Vite UI and serves it at `/ui` on the REST
-listener. The shell and static assets are public; every API call the UI makes
-is still bearer-token guarded. Open `http://127.0.0.1:8080/ui/`, enter
-`AEGIS_API_TOKEN`, and use the dashboard (status, positions, pause/resume/
-flatten, live arming, chart), configuration (risk limits), backtest
-(validate + run), audit trail, and log/event streams.
-
-Rebuild the embedded assets after changing the UI:
-
-```sh
-cd webui
-npm install
-npm run build   # tsc --noEmit && vite build into webui/dist
-```
-
-## Decision models and the LLM router (M3)
-
-Set `[decision].enabled = true` to score signals with the two ONNX models in
-`models/` (`regime_v1.onnx`, `setup_v1.onnx`, manifest version `1.0.0`). The
-models share an eight-feature pipeline over each symbol's last 40 ticks; the
-test suite asserts a rising market classifies as `trending_up` and a flat one
-as `ranging`. Regenerate the committed models with
-`python3 scripts/generate_onnx_models.py` (requires `onnx` and `numpy`).
-
-Set `[llm].enabled = true` and choose `provider = "ollama"` or `"openai"`
-(`base_url`, `model`, and for OpenAI the `AEGIS_LLM_API_KEY` environment
-variable). Calls are bounded by a timeout, a lifetime call budget, and a
-circuit breaker; output is parsed strictly as an advisory JSON object and
-rejected otherwise. The prompt includes recent signals, risk decisions, orders,
-and fills for the symbol from the audit store.
-
-The arbiter combines EA confidence, model score, and advisory confidence with
-`[scoring]` weights, renormalized over the inputs present for each signal. The
-weighted confidence is gated against `min_confidence`, and every input, weight,
-model version, regime, and advisory lands on the signal's audit row (plus a
-`decision_model` event and an `advisories` row).
-
-## Desktop client (M5)
-
-`aegis-desktop` is the GPUI client. With no flags it starts a dry-run daemon
-in-process and opens the window with status, chart, decision traces, and
-kill-switch controls (pause, resume, flatten, arm/disarm, risk configuration).
-`--connect http://127.0.0.1:8080` drives a running daemon instead; the bearer
-token comes from `AEGIS_API_TOKEN`.
+`aegis-desktop` is the GPUI client. Run in-process (dry-run daemon) or connect
+remotely via `--connect`:
 
 ```sh
 cargo run -p gpui-app --bin aegis-desktop -- --config aegis.toml
@@ -304,18 +338,18 @@ AEGIS_API_TOKEN="$AEGIS_API_TOKEN" cargo run -p gpui-app --bin aegis-desktop -- 
   --connect http://127.0.0.1:8080
 ```
 
-The client library (`crates/gpui-app/src/client.rs`) is headless-testable; the
-test suite covers both connection modes against real daemons and REST fixtures.
-
 ## Milestones
 
 | Milestone | Status |
 | --- | --- |
 | M1 — core vertical slice | done |
-| M2 — MT5 bridge (MQ5 EA, HMAC auth, replay recording) | done |
-| M3 — ONNX decision models and the LLM router | done |
-| M4 — embedded React WebUI | done |
+| M2 — MT5 bridge (MQ5 EA, HMAC auth, live v2 execution, replay recording) | done |
+| M3 — ONNX decision models and LLM router | done |
+| M4 — embedded dark React WebUI | done |
 | M5 — GPUI desktop client | done |
 
-See `docs/ARCHITECTURE.md` for the full design and `docs/BRIDGE_PROTOCOL.md`
-for the M2 bridge contract.
+## Documentation
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — pipeline, crates, arm state machine, determinism
+- [docs/BRIDGE_PROTOCOL.md](docs/BRIDGE_PROTOCOL.md) — protocol v2 wire format and demo-terminal checklist
+- [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — distroless container, secrets, backups, operations

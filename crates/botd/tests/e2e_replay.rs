@@ -640,6 +640,11 @@ async fn daemon_publishes_tick_and_control_events_and_timestamps_arm_events() {
         .expect("tick event channel error");
     assert_eq!(tick_event.stage, "tick");
     assert_eq!(tick_event.ts, t.ts);
+    let tick_payload: serde_json::Value = serde_json::from_str(&tick_event.payload_json).unwrap();
+    assert_eq!(tick_payload["symbol"], t.symbol);
+    assert_eq!(tick_payload["bid"], t.bid);
+    assert_eq!(tick_payload["ask"], t.ask);
+    assert_eq!(tick_payload["ts"], t.ts);
 
     daemon.control.pause().await.unwrap();
     let pause_event = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())

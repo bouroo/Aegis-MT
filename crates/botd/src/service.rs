@@ -212,6 +212,9 @@ impl Daemon {
         let trace_id = domain::TraceId::new().to_string();
         let payload = serde_json::json!({
             "symbol": tick.symbol,
+            "bid": tick.bid,
+            "ask": tick.ask,
+            "ts": tick.ts,
             "dispatched": dispatched.len(),
         });
         self.control.publish_event(StreamEvent {
