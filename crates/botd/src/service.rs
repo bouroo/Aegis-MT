@@ -9,7 +9,6 @@ use js_ea_runtime::host::HostEvent;
 use js_ea_runtime::loader::ScriptLoader;
 use js_ea_runtime::runtime::RuntimeLimits;
 use mt5_gateway::backend::Backend;
-use tokio::sync::broadcast;
 
 use crate::arm::ArmStateMachine;
 use crate::audit::AuditStore;
@@ -82,7 +81,6 @@ pub struct Daemon {
     pub backend: Arc<dyn Backend>,
     /// Live executor shared with the authenticated bridge peer.
     pub bridge_live: Arc<crate::bridge::BridgeLiveExecutor>,
-    events: broadcast::Sender<StreamEvent>,
 }
 
 impl Daemon {
@@ -132,7 +130,6 @@ impl Daemon {
             .with_live_arm(Arc::clone(&arm)),
         );
 
-        let (events, _) = broadcast::channel(1024);
         let loader = Arc::new(ScriptLoader::new(RuntimeLimits::default()));
 
         let control = DaemonControlService::new(
@@ -159,7 +156,6 @@ impl Daemon {
             loader,
             backend,
             bridge_live,
-            events,
         })
     }
 
@@ -218,7 +214,7 @@ impl Daemon {
             "symbol": tick.symbol,
             "dispatched": dispatched.len(),
         });
-        let _ = self.events.send(StreamEvent {
+        self.control.publish_event(StreamEvent {
             stage: "tick".to_string(),
             trace_id,
             ts: tick.ts,

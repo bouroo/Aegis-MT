@@ -5,7 +5,7 @@ sandboxed JavaScript/TypeScript strategies, gates every order through a
 deterministic risk engine, and records every decision in an auditable SQLite
 trail.
 
-**Milestones 1 through 5 are complete. This is the current beta release (v0.1.0-beta.2).** The daemon is headless and fully testable. Dry-run and replay remain the defaults. Live trading is an explicit opt-in: it requires `mode = "live"`, an enabled authenticated MT5 bridge peer, and an operator arming with a bounded TTL. Approved orders cross that bridge as `OrderRequest` frames; the MQ5 EA executes market orders and returns an `OrderResult`. A disarmed daemon fails closed and never sends a live order.
+**Milestones 1 through 5 are complete. This is the current beta release (v0.1.0-beta.3).** The daemon is headless and fully testable. Dry-run and replay remain the defaults. Live trading is an explicit opt-in: it requires `mode = "live"`, an enabled authenticated MT5 bridge peer, and an operator arming with a bounded TTL. Approved orders cross that bridge as `OrderRequest` frames; the MQ5 EA executes market orders and returns an `OrderResult`. A disarmed daemon fails closed and never sends a live order.
 
 ## Layout
 

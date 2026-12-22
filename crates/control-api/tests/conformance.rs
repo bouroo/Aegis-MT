@@ -206,9 +206,10 @@ impl Harness {
 
         let grpc_listener = tokio::net::TcpListener::bind(grpc_addr).await.unwrap();
         let grpc_addr = grpc_listener.local_addr().unwrap();
-        let server = pb::control_server::ControlServer::new(control_api::grpc::GrpcService::new(
-            Arc::clone(&service) as Arc<dyn ControlService>,
-        ));
+        let server = pb::control_server::ControlServer::with_interceptor(
+            control_api::grpc::GrpcService::new(Arc::clone(&service) as Arc<dyn ControlService>),
+            control_api::grpc::bearer_interceptor(TOKEN),
+        );
         tokio::spawn(async move {
             let incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc_listener);
             let _ = tonic::transport::Server::builder()
@@ -262,8 +263,42 @@ impl RestClient {
     }
 }
 
-/// A gRPC client for the tonic adapter.
-async fn grpc_client(addr: SocketAddr) -> pb::control_client::ControlClient<Channel> {
+type AuthedGrpcClient = pb::control_client::ControlClient<
+    tonic::service::interceptor::InterceptedService<Channel, AuthInterceptor>,
+>;
+
+#[derive(Clone)]
+struct AuthInterceptor {
+    header: tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
+}
+
+impl tonic::service::Interceptor for AuthInterceptor {
+    fn call(
+        &mut self,
+        mut request: tonic::Request<()>,
+    ) -> Result<tonic::Request<()>, tonic::Status> {
+        request
+            .metadata_mut()
+            .insert("authorization", self.header.clone());
+        Ok(request)
+    }
+}
+
+/// A gRPC client for the tonic adapter carrying the test bearer token.
+async fn grpc_client(addr: SocketAddr) -> AuthedGrpcClient {
+    let endpoint = format!("http://{addr}");
+    let channel = tonic::transport::Channel::from_shared(endpoint)
+        .expect("endpoint")
+        .connect()
+        .await
+        .expect("grpc connect");
+    let header: tonic::metadata::MetadataValue<tonic::metadata::Ascii> =
+        format!("Bearer {TOKEN}").parse().expect("bearer header");
+    pb::control_client::ControlClient::with_interceptor(channel, AuthInterceptor { header })
+}
+
+/// An unauthenticated gRPC client used to verify interceptor rejection.
+async fn unauthed_grpc_client(addr: SocketAddr) -> pb::control_client::ControlClient<Channel> {
     let endpoint = format!("http://{addr}");
     let channel = tonic::transport::Channel::from_shared(endpoint)
         .expect("endpoint")
@@ -871,7 +906,7 @@ async fn ws_command(
     serde_json::from_str(&message).expect("the websocket response must be JSON")
 }
 
-async fn grpc_audit_len(client: &mut pb::control_client::ControlClient<Channel>) -> usize {
+async fn grpc_audit_len(client: &mut AuthedGrpcClient) -> usize {
     client
         .get_audit(pb::GetAuditRequest {
             table: String::new(),
@@ -997,6 +1032,47 @@ async fn the_rest_api_rejects_a_missing_token() {
         .await
         .unwrap();
     assert_eq!(response.status().as_u16(), 403);
+}
+
+#[tokio::test]
+async fn the_grpc_api_rejects_missing_malformed_and_wrong_tokens() {
+    let harness = Harness::start().await;
+
+    let mut unauthed = unauthed_grpc_client(harness.grpc_addr).await;
+    let err = unauthed
+        .get_status(pb::GetStatusRequest {})
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+    let channel = tonic::transport::Channel::from_shared(format!("http://{}", harness.grpc_addr))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let malformed: tonic::metadata::MetadataValue<tonic::metadata::Ascii> =
+        "Token nope".parse().unwrap();
+    let mut bad_scheme = pb::control_client::ControlClient::with_interceptor(
+        channel.clone(),
+        AuthInterceptor { header: malformed },
+    );
+    let err = bad_scheme
+        .get_status(pb::GetStatusRequest {})
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+    let wrong: tonic::metadata::MetadataValue<tonic::metadata::Ascii> =
+        "Bearer wrong".parse().unwrap();
+    let mut bad_token = pb::control_client::ControlClient::with_interceptor(
+        channel,
+        AuthInterceptor { header: wrong },
+    );
+    let err = bad_token
+        .get_status(pb::GetStatusRequest {})
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
 }
 
 /// A minimal WebSocket client, enough to read one text frame.

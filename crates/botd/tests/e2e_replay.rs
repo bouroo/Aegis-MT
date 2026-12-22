@@ -614,3 +614,153 @@ fn the_sample_strategy_file_exists() {
         strategy_path().display()
     );
 }
+
+#[tokio::test]
+async fn daemon_publishes_tick_and_control_events_and_timestamps_arm_events() {
+    use control_api::service::ControlService;
+
+    let db = temp_db("events");
+    let config = AegisConfig {
+        mode: Mode::DryRun,
+        audit: botd::config::AuditConfig { path: db.clone() },
+        strategy: botd::config::StrategyConfig {
+            path: strategy_path().to_string_lossy().to_string(),
+            symbols: Vec::new(),
+        },
+        ..AegisConfig::default()
+    };
+    let daemon = Daemon::new(config).unwrap();
+    let mut events = daemon.control.subscribe_events();
+
+    let t = tick(1_700_000_000_000, 1.1000);
+    daemon.process_tick(&t).await;
+    let tick_event = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
+        .await
+        .expect("tick event timed out")
+        .expect("tick event channel error");
+    assert_eq!(tick_event.stage, "tick");
+    assert_eq!(tick_event.ts, t.ts);
+
+    daemon.control.pause().await.unwrap();
+    let pause_event = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
+        .await
+        .expect("pause event timed out")
+        .expect("pause event channel error");
+    assert_eq!(pause_event.stage, "pause");
+
+    daemon.audit.flush().unwrap();
+    let arm_rows = daemon
+        .audit
+        .query(Some("arm_events"), Some(10), None)
+        .unwrap();
+    assert_eq!(arm_rows.len(), 1);
+    let parsed: serde_json::Value = serde_json::from_str(&arm_rows[0].json).unwrap();
+    assert!(
+        parsed["ts"].as_i64().unwrap_or(0) > 0,
+        "arm_events must carry a real timestamp: {parsed}"
+    );
+
+    let _ = std::fs::remove_file(&db);
+}
+
+#[tokio::test]
+async fn control_run_backtest_is_isolated_and_deterministic() {
+    use control_api::service::ControlService;
+
+    let db = temp_db("control-backtest");
+    seed_ticks(&db);
+    let config = AegisConfig {
+        mode: Mode::DryRun,
+        audit: botd::config::AuditConfig { path: db.clone() },
+        strategy: botd::config::StrategyConfig {
+            path: strategy_path().to_string_lossy().to_string(),
+            symbols: Vec::new(),
+        },
+        ..AegisConfig::default()
+    };
+    let daemon = Daemon::new(config).unwrap();
+    let strat = strategy_path().to_string_lossy().to_string();
+
+    let first = daemon
+        .control
+        .run_backtest(&strat, "EURUSD", 42)
+        .await
+        .unwrap();
+    let second = daemon
+        .control
+        .run_backtest(&strat, "EURUSD", 42)
+        .await
+        .unwrap();
+    assert_eq!(first.signals, second.signals);
+    assert_eq!(first.orders, second.orders);
+    assert_eq!(first.fills, second.fills);
+    assert_eq!(first.vetoes, second.vetoes);
+    assert!(first.signals > 0, "expected backtest to emit signals");
+
+    let status = daemon.control.get_status().await.unwrap();
+    assert_eq!(
+        status.tick_count, 0,
+        "backtest must not mutate live counters"
+    );
+    assert_eq!(
+        status.order_count, 0,
+        "backtest must not mutate live counters"
+    );
+    assert!(
+        status.positions.is_empty(),
+        "backtest must not mutate live positions"
+    );
+
+    let _ = std::fs::remove_file(&db);
+}
+
+#[tokio::test]
+async fn patch_risk_config_rejects_invalid_values() {
+    use control_api::model::RiskConfigPatch;
+    use control_api::service::{ControlError, ControlService};
+
+    let db = temp_db("risk-patch-validation");
+    let config = AegisConfig {
+        mode: Mode::DryRun,
+        audit: botd::config::AuditConfig { path: db.clone() },
+        ..AegisConfig::default()
+    };
+    let daemon = Daemon::new(config).unwrap();
+
+    for patch in [
+        RiskConfigPatch {
+            min_confidence: Some(1.5),
+            ..Default::default()
+        },
+        RiskConfigPatch {
+            max_order_lots: Some(-1.0),
+            ..Default::default()
+        },
+        RiskConfigPatch {
+            max_order_lots: Some(f64::NAN),
+            ..Default::default()
+        },
+        RiskConfigPatch {
+            max_drawdown_pct: Some(2.0),
+            ..Default::default()
+        },
+        RiskConfigPatch {
+            max_daily_loss: Some(0.0),
+            ..Default::default()
+        },
+        RiskConfigPatch {
+            max_orders_per_window: Some(0),
+            ..Default::default()
+        },
+    ] {
+        assert!(
+            matches!(
+                daemon.control.patch_risk_config(patch.clone()).await,
+                Err(ControlError::Invalid(_))
+            ),
+            "expected invalid patch error for {patch:?}"
+        );
+    }
+
+    let _ = std::fs::remove_file(&db);
+}

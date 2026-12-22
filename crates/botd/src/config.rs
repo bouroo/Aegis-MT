@@ -533,20 +533,28 @@ impl AegisConfig {
                     }
                 }
                 "risk" => {
-                    let parsed: f64 = value.parse().map_err(|_| {
-                        ConfigError::Invalid(format!("risk.{field} must be a number in {key}"))
-                    })?;
-                    match field {
-                        "min_confidence" => self.risk.min_confidence = parsed,
-                        "max_order_lots" => self.risk.max_order_lots = parsed,
-                        "max_symbol_lots" => self.risk.max_symbol_lots = parsed,
-                        "max_total_lots" => self.risk.max_total_lots = parsed,
-                        "max_drawdown_pct" => self.risk.max_drawdown_pct = parsed,
-                        "max_daily_loss" => self.risk.max_daily_loss = parsed,
-                        other => {
-                            return Err(ConfigError::Invalid(format!(
-                                "unknown risk option {other:?} in {key}"
-                            )));
+                    if field == "max_orders_per_window" {
+                        self.risk.max_orders_per_window = value.parse().map_err(|_| {
+                            ConfigError::Invalid(format!(
+                                "risk.max_orders_per_window must be a positive integer in {key}"
+                            ))
+                        })?;
+                    } else {
+                        let parsed: f64 = value.parse().map_err(|_| {
+                            ConfigError::Invalid(format!("risk.{field} must be a number in {key}"))
+                        })?;
+                        match field {
+                            "min_confidence" => self.risk.min_confidence = parsed,
+                            "max_order_lots" => self.risk.max_order_lots = parsed,
+                            "max_symbol_lots" => self.risk.max_symbol_lots = parsed,
+                            "max_total_lots" => self.risk.max_total_lots = parsed,
+                            "max_drawdown_pct" => self.risk.max_drawdown_pct = parsed,
+                            "max_daily_loss" => self.risk.max_daily_loss = parsed,
+                            other => {
+                                return Err(ConfigError::Invalid(format!(
+                                    "unknown risk option {other:?} in {key}"
+                                )));
+                            }
                         }
                     }
                 }
@@ -571,22 +579,57 @@ impl AegisConfig {
     /// Returns [`ConfigError`] when a limit is not positive or the mode is
     /// unsupported.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.risk.max_order_lots <= 0.0 {
+        if self.server.bind.parse::<std::net::SocketAddr>().is_err() {
+            return Err(ConfigError::Invalid(format!(
+                "server.bind {:?} is not a socket address",
+                self.server.bind
+            )));
+        }
+        if self
+            .server
+            .grpc_bind
+            .parse::<std::net::SocketAddr>()
+            .is_err()
+        {
+            return Err(ConfigError::Invalid(format!(
+                "server.grpc_bind {:?} is not a socket address",
+                self.server.grpc_bind
+            )));
+        }
+        if !self.risk.max_order_lots.is_finite() || self.risk.max_order_lots <= 0.0 {
             return Err(ConfigError::Invalid(
                 "risk.max_order_lots must be positive".into(),
             ));
         }
-        if self.risk.max_symbol_lots <= 0.0 {
+        if !self.risk.max_symbol_lots.is_finite() || self.risk.max_symbol_lots <= 0.0 {
             return Err(ConfigError::Invalid(
                 "risk.max_symbol_lots must be positive".into(),
             ));
         }
-        if self.risk.max_total_lots <= 0.0 {
+        if !self.risk.max_total_lots.is_finite() || self.risk.max_total_lots <= 0.0 {
             return Err(ConfigError::Invalid(
                 "risk.max_total_lots must be positive".into(),
             ));
         }
-        if !(0.0..=1.0).contains(&self.risk.min_confidence) {
+        if !self.risk.max_daily_loss.is_finite() || self.risk.max_daily_loss <= 0.0 {
+            return Err(ConfigError::Invalid(
+                "risk.max_daily_loss must be positive".into(),
+            ));
+        }
+        if !self.risk.max_drawdown_pct.is_finite()
+            || !(0.0..=1.0).contains(&self.risk.max_drawdown_pct)
+        {
+            return Err(ConfigError::Invalid(
+                "risk.max_drawdown_pct must be between 0 and 1".into(),
+            ));
+        }
+        if self.risk.max_orders_per_window == 0 {
+            return Err(ConfigError::Invalid(
+                "risk.max_orders_per_window must be positive".into(),
+            ));
+        }
+        if !self.risk.min_confidence.is_finite() || !(0.0..=1.0).contains(&self.risk.min_confidence)
+        {
             return Err(ConfigError::Invalid(
                 "risk.min_confidence must be between 0 and 1".into(),
             ));
@@ -610,12 +653,15 @@ impl AegisConfig {
                 "llm.timeout_ms must be positive when the LLM router is enabled".into(),
             ));
         }
-        if self.scoring.ea_weight < 0.0
+        if !self.scoring.ea_weight.is_finite()
+            || !self.scoring.model_weight.is_finite()
+            || !self.scoring.llm_weight.is_finite()
+            || self.scoring.ea_weight < 0.0
             || self.scoring.model_weight < 0.0
             || self.scoring.llm_weight < 0.0
         {
             return Err(ConfigError::Invalid(
-                "scoring weights must not be negative".into(),
+                "scoring weights must be finite and not negative".into(),
             ));
         }
         if self.scoring.ea_weight == 0.0
@@ -670,6 +716,7 @@ fn parse_mode(value: &str, key: &str) -> Result<Mode, ConfigError> {
 pub fn api_token() -> Option<String> {
     std::env::var("AEGIS_API_TOKEN")
         .ok()
+        .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
 }
 
@@ -678,6 +725,7 @@ pub fn api_token() -> Option<String> {
 pub fn arm_confirm_token() -> Option<String> {
     std::env::var("AEGIS_ARM_TOKEN")
         .ok()
+        .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
 }
 
@@ -768,6 +816,37 @@ max_order_lots = 2.5
     fn rejects_negative_limits() {
         let mut config = AegisConfig::default();
         config.risk.max_order_lots = 0.0;
+        assert!(matches!(config.validate(), Err(ConfigError::Invalid(_))));
+    }
+
+    #[test]
+    fn rejects_nan_and_out_of_range_risk_and_bind_limits() {
+        let mut config = AegisConfig::default();
+        config.risk.max_order_lots = f64::NAN;
+        assert!(matches!(config.validate(), Err(ConfigError::Invalid(_))));
+
+        let mut config = AegisConfig::default();
+        config.risk.max_daily_loss = 0.0;
+        assert!(matches!(config.validate(), Err(ConfigError::Invalid(_))));
+
+        let mut config = AegisConfig::default();
+        config.risk.max_drawdown_pct = 1.5;
+        assert!(matches!(config.validate(), Err(ConfigError::Invalid(_))));
+
+        let mut config = AegisConfig::default();
+        config.risk.max_orders_per_window = 0;
+        assert!(matches!(config.validate(), Err(ConfigError::Invalid(_))));
+
+        let mut config = AegisConfig::default();
+        config.scoring.ea_weight = f64::NAN;
+        assert!(matches!(config.validate(), Err(ConfigError::Invalid(_))));
+
+        let mut config = AegisConfig::default();
+        config.server.bind = "not-an-address".into();
+        assert!(matches!(config.validate(), Err(ConfigError::Invalid(_))));
+
+        let mut config = AegisConfig::default();
+        config.server.grpc_bind = "not-an-address".into();
         assert!(matches!(config.validate(), Err(ConfigError::Invalid(_))));
     }
 }

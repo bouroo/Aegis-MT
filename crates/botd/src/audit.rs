@@ -62,6 +62,7 @@ impl AuditStore {
             }
         }
         let conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         Self::migrate(&conn)?;
 
         let (tx, rx) = mpsc::sync_channel::<PendingRow>(4096);
@@ -77,6 +78,9 @@ impl AuditStore {
                         return;
                     }
                 };
+                if let Err(e) = conn.busy_timeout(std::time::Duration::from_secs(5)) {
+                    tracing::error!(error = %e, "audit writer could not configure busy_timeout");
+                }
                 if let Err(e) =
                     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
                 {
@@ -252,7 +256,7 @@ impl AuditStore {
     ) -> Result<Vec<AuditRow>, AuditError> {
         // Readers see every row queued before this query.
         self.flush()?;
-        let conn = Connection::open(&self.path)?;
+        let conn = self.open_reader()?;
         let mut rows = Vec::new();
         let tables = match table {
             Some(t) => vec![t.to_string()],
@@ -326,7 +330,7 @@ impl AuditStore {
         limit: usize,
     ) -> Result<Vec<(i64, String, String)>, AuditError> {
         self.flush()?;
-        let conn = Connection::open(&self.path)?;
+        let conn = self.open_reader()?;
         let mut entries: Vec<(i64, String, String)> = Vec::new();
         let sources: [(&str, &str); 4] = [
             (
@@ -376,14 +380,14 @@ impl AuditStore {
     /// Returns [`AuditError`] when the query fails.
     pub fn read_ticks(&self, symbol: Option<&str>) -> Result<Vec<domain::Tick>, AuditError> {
         self.flush()?;
-        let conn = Connection::open(&self.path)?;
+        let conn = self.open_reader()?;
         let mut stmt = match symbol {
             Some(_) => conn.prepare(
-                "SELECT ts, symbol, bid, ask, volume FROM ticks WHERE symbol = ?1 ORDER BY ts ASC",
+                "SELECT ts, symbol, bid, ask, volume FROM ticks WHERE symbol = ?1 ORDER BY ts ASC, id ASC",
             )?,
-            None => {
-                conn.prepare("SELECT ts, symbol, bid, ask, volume FROM ticks ORDER BY ts ASC")?
-            }
+            None => conn.prepare(
+                "SELECT ts, symbol, bid, ask, volume FROM ticks ORDER BY ts ASC, id ASC",
+            )?,
         };
         let mut ticks = Vec::new();
         let mut rows = if let Some(symbol) = symbol {
@@ -401,6 +405,12 @@ impl AuditStore {
             });
         }
         Ok(ticks)
+    }
+
+    fn open_reader(&self) -> Result<Connection, AuditError> {
+        let conn = Connection::open(&self.path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        Ok(conn)
     }
 
     /// The event broadcast channel, so the control API can stream audit events.

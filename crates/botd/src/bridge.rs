@@ -34,6 +34,10 @@ use crate::service::Daemon;
 /// An idle bridge peer receives a `Heartbeat` after this long without traffic.
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 
+/// A bridge peer that produces no valid inbound frame for this long is dropped
+/// so a reconnecting EA is not blocked behind a half-open socket.
+pub const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How long a live order waits for the EA's terminal `OrderResult`.
 pub const ORDER_RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -318,14 +322,19 @@ async fn serve_peer(
         Received(Result<BridgeMessage, BridgeError>),
         Outbound(Option<BridgeMessage>),
         Heartbeat,
+        IdleTimeout,
         Worker(Result<(), BridgeError>),
     }
 
+    let mut last_inbound = tokio::time::Instant::now();
+
     loop {
+        let idle_deadline = last_inbound + PEER_IDLE_TIMEOUT;
         let event = tokio::select! {
             received = connection.recv() => Event::Received(received),
             outbound = outbound_rx.recv() => Event::Outbound(outbound),
             () = tokio::time::sleep(HEARTBEAT_INTERVAL) => Event::Heartbeat,
+            () = tokio::time::sleep_until(idle_deadline) => Event::IdleTimeout,
             result = &mut worker => Event::Worker(result),
         };
 
@@ -343,12 +352,22 @@ async fn serve_peer(
                     break;
                 }
             }
+            Event::IdleTimeout => {
+                tracing::warn!(
+                    client = %client_id,
+                    timeout_secs = PEER_IDLE_TIMEOUT.as_secs(),
+                    "bridge peer idle timeout; disconnecting"
+                );
+                break;
+            }
             Event::Received(Ok(BridgeMessage::OrderResult(result))) => {
+                last_inbound = tokio::time::Instant::now();
                 if !live.complete_order(result) {
                     tracing::warn!(client = %client_id, "unexpected bridge OrderResult");
                 }
             }
             Event::Received(Ok(message)) => {
+                last_inbound = tokio::time::Instant::now();
                 if inbound_tx.send(message).is_err() {
                     break;
                 }

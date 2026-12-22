@@ -22,7 +22,7 @@ pub mod pb {
 
 pub use auth::{AuthError, check_header, constant_time_eq, require_bearer};
 pub use command::{COMMAND_NAMES, CommandRequest, CommandResponse};
-pub use grpc::{GrpcService, serve_grpc};
+pub use grpc::{GrpcService, bearer_interceptor, serve_grpc};
 pub use model::{
     ArmReport, ArmStateSnapshot, AuditQuery, AuditRow, BacktestReport, FlattenReport, LogLine,
     ModeSnapshot, PausedSnapshot, PositionView, ResumedSnapshot, RiskConfigPatch, StatusSnapshot,
