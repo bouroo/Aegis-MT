@@ -73,8 +73,9 @@ scripts/             e2e_smoke.sh and ONNX model generator
 ## Build & Test
 
 Requires a stable Rust toolchain, `protoc` (for gRPC codegen), Node.js 22
-(when rebuilding the embedded WebUI), and on Linux `libxkbcommon-dev` and
-`libxkbcommon-x11-dev` (for the GPUI X11/Wayland desktop client).
+(when rebuilding the embedded WebUI), and on Linux `libxkbcommon-dev`,
+`libxkbcommon-x11-dev`, `libfontconfig1-dev`, and `libfreetype-dev` (for the
+GPUI X11/Wayland desktop client).
 
 ```sh
 cargo fmt --all --check
@@ -346,7 +347,7 @@ Run in-process (dry-run daemon) or connect remotely via `--connect`:
 
 ```sh
 # Linux build dependency (Ubuntu/Debian)
-sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev
+sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype-dev
 
 # In-process dry-run mode
 cargo run -p gpui-app --bin aegis-desktop -- --config aegis.toml
