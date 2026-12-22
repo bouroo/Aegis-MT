@@ -70,6 +70,7 @@ ulong    g_last_peer_seq = 0;
 ulong    g_next_attempt_ms = 0;
 ulong    g_backoff_ms = RECONNECT_MIN_MS;
 ulong    g_last_sent_heartbeat_ms = 0;
+ulong    g_last_recv_ms = 0;
 
 uchar    g_session_key[32];
 uchar    g_frame_key[32];
@@ -80,8 +81,6 @@ bool     g_ema_init = false;
 double   g_fast_ema = 0.0;
 double   g_slow_ema = 0.0;
 int      g_obs_count = 0;
-double   g_fast_sum = 0.0;
-double   g_slow_sum = 0.0;
 bool     g_in_position = false;
 double   g_fast_prev = 0.0;
 double   g_slow_prev = 0.0;
@@ -1021,6 +1020,7 @@ bool pump_rxbuf()
          return false;
         }
       g_last_peer_seq = seq;
+      g_last_recv_ms = GetTickCount64();
 
       // Consume the frame before handling it.
       uchar rest[];
@@ -1091,8 +1091,6 @@ void maybe_emit_signal(const string symbol, const double mid, const double bid, 
    if(!InpEmitSignals)
       return;
    g_obs_count++;
-   g_fast_sum += mid;
-   g_slow_sum += mid;
 
    double fast;
    double slow;
@@ -1106,12 +1104,10 @@ void maybe_emit_signal(const string symbol, const double mid, const double bid, 
      }
    else
      {
-      double avg_fast = g_fast_sum / g_obs_count;
-      double avg_slow = g_slow_sum / g_obs_count;
       double kf = 2.0 / (InpFastPeriod + 1.0);
       double ks = 2.0 / (InpSlowPeriod + 1.0);
-      fast = g_fast_ema + (avg_fast - g_fast_ema) * kf;
-      slow = g_slow_ema + (avg_slow - g_slow_ema) * ks;
+      fast = g_fast_ema + (mid - g_fast_ema) * kf;
+      slow = g_slow_ema + (mid - g_slow_ema) * ks;
      }
 
    if(g_obs_count >= InpSlowPeriod)
@@ -1202,6 +1198,12 @@ void OnTimer()
       return;
 
    ulong now = GetTickCount64();
+   ulong idle_limit = (ulong)MathMax(InpHeartbeatMs, 1000) * 3;
+   if(now - g_last_recv_ms >= idle_limit)
+     {
+      schedule_reconnect("daemon heartbeat timeout");
+      return;
+     }
    if(now - g_last_sent_heartbeat_ms >= (ulong)InpHeartbeatMs)
      {
       uchar payload[];

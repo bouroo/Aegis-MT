@@ -25,7 +25,7 @@ cleanup() {
     kill "$BOTD_PID" 2>/dev/null || true
     wait "$BOTD_PID" 2>/dev/null || true
   fi
-  rm -rf "$(dirname "$DB")" "$LOG"
+  rm -rf "$(dirname "$DB")" "$LOG" aegis-smoke.toml
 }
 trap cleanup EXIT
 
@@ -51,7 +51,7 @@ bind = "127.0.0.1:${BRIDGE_PORT}"
 EOF
 
 echo "==> starting botd"
-cargo run --quiet -p botd -- --config aegis-smoke.toml > "$LOG" 2>&1 &
+./target/debug/botd --config aegis-smoke.toml > "$LOG" 2>&1 &
 BOTD_PID=$!
 
 # Wait for the API to accept requests.
@@ -74,7 +74,7 @@ if ! curl -sf "${API_URL}/healthz" > /dev/null 2>&1; then
 fi
 
 botctl() {
-  cargo run --quiet -p botctl -- --url "$API_URL" --token "$TOKEN" "$@"
+  ./target/debug/botctl --url "$API_URL" --token "$TOKEN" "$@"
 }
 
 echo "==> status --json"

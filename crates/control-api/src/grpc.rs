@@ -286,13 +286,40 @@ fn log_to_pb(line: LogLine) -> pb::LogRecord {
     }
 }
 
-/// Serves the gRPC control service.
+/// Builds a tonic interceptor that enforces the bearer token on every RPC.
+pub fn bearer_interceptor(
+    token: &str,
+) -> impl Fn(Request<()>) -> Result<Request<()>, Status> + Clone + Send + Sync + 'static {
+    let expected = Arc::<str>::from(token);
+    move |request: Request<()>| {
+        let header = request
+            .metadata()
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .ok_or_else(|| Status::unauthenticated("missing authorization metadata"))?;
+        match crate::auth::check_header(header, &expected) {
+            Ok(_) => Ok(request),
+            Err(crate::auth::AuthError::Missing | crate::auth::AuthError::Malformed) => {
+                Err(Status::unauthenticated("malformed authorization metadata"))
+            }
+            Err(crate::auth::AuthError::Invalid) => {
+                Err(Status::permission_denied("invalid bearer token"))
+            }
+        }
+    }
+}
+
+/// Serves the gRPC control service with bearer-token authentication.
 pub async fn serve_grpc(
     addr: std::net::SocketAddr,
     service: Arc<dyn ControlService>,
+    token: String,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<(), tonic::transport::Error> {
-    let server = pb::control_server::ControlServer::new(GrpcService::new(service));
+    let server = pb::control_server::ControlServer::with_interceptor(
+        GrpcService::new(service),
+        bearer_interceptor(&token),
+    );
     tonic::transport::Server::builder()
         .add_service(server)
         .serve_with_shutdown(addr, shutdown)

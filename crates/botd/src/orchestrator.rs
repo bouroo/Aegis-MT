@@ -276,7 +276,7 @@ impl Orchestrator {
                 Some("flatten all positions".to_string()),
             );
             let decision = self.close_risk_decision(&request);
-            self.audit_risk(trace_id, &decision, &request, 0);
+            self.audit_risk(trace_id, &decision, &request, wall_clock_ms());
             match decision {
                 RiskDecision::Veto { .. } => {
                     Counters::bump(&self.counters.vetoes);
@@ -756,7 +756,7 @@ impl Orchestrator {
     /// Audits an arm-state change.
     pub fn audit_arm_event(&self, action: &str, actor: &str, ttl_ms: i64) {
         let json = serde_json::json!({
-            "ts": 0,
+            "ts": wall_clock_ms(),
             "action": action,
             "actor": actor,
             "ttl_ms": ttl_ms,
@@ -766,6 +766,16 @@ impl Orchestrator {
             json: json.to_string(),
         });
     }
+}
+
+/// Current wall-clock timestamp in milliseconds since the Unix epoch.
+///
+/// Used only for operator control/arm events; tick-driven pipeline rows always
+/// carry `tick.ts` so replay remains deterministic.
+fn wall_clock_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 fn tick_json(tick: &Tick) -> serde_json::Value {

@@ -107,7 +107,8 @@ the workspace inherits `unsafe_code = "forbid"`.
 
 A transport-agnostic `ControlService` trait, with two adapters:
 
-- **gRPC** — `tonic`, generated from `proto/aegis/v1/control.proto`.
+- **gRPC** — `tonic`, generated from `proto/aegis/v1/control.proto`, with the
+  same bearer-token interceptor (`authorization: Bearer <token>`).
 - **REST + WebSocket** — `axum`, with the same bearer-token middleware.
 
 The conformance suite (`crates/control-api/tests/conformance.rs`) runs the same
