@@ -30,6 +30,9 @@ jobs:
           # the GitHub API, so the token is what keeps it off the rate limit.
           version: "37.1"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install Linux GUI dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype-dev
       - run: cargo build --workspace --all-targets
 
   test:
@@ -48,6 +51,9 @@ jobs:
         with:
           version: "37.1"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install Linux GUI dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype-dev
       - run: cargo test --workspace
 
   lint:
@@ -64,6 +70,8 @@ jobs:
         with:
           version: "37.1"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install Linux GUI dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype-dev
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
 

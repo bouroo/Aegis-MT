@@ -460,6 +460,7 @@ pub fn build_client(config_path: &Path, connect: Option<&str>) -> Result<Arc<dyn
         Some(url) => {
             let token = std::env::var("AEGIS_API_TOKEN")
                 .ok()
+                .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty())
                 .context("AEGIS_API_TOKEN must be set for --connect mode")?;
             Ok(Arc::new(RemoteClient::new(url, &token)))
