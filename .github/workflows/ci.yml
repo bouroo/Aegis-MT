@@ -90,3 +90,4 @@ jobs:
           cache-dependency-path: webui/package-lock.json
       - run: npm ci
       - run: npm run build
+      - run: npx tsc --noEmit -p ../strategies/tsconfig.json

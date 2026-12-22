@@ -214,6 +214,12 @@ function onTick(tick: Tick): void {
 orders; the arbiter gates them on confidence and removes duplicates, the risk
 engine has final say, and only the orchestrator constructs an `OrderRequest`.
 
+For IDE autocomplete and type checking without red underlines on `aegis.*` or
+`Tick`/`Bar`, place strategies under `strategies/` (which ships
+`strategies/aegis.d.ts`, `strategies/sandbox-globals.d.ts`, and
+`strategies/tsconfig.json`). For files outside `strategies/`, copy `aegis.d.ts`
+next to your script or add `/// <reference path="./aegis.d.ts" />` at the top.
+
 ### Sample strategies
 
 `strategies/samples/` contains four self-contained examples, each loadable via
